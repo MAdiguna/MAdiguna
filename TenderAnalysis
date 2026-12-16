@@ -1,0 +1,3590 @@
+<?php
+
+namespace App\Controllers;
+
+use App\Controllers\BaseController;
+use App\Models\ProcurementModel;
+use App\Models\TenderAnalysisDocumentModel;
+use App\Libraries\TenderPdfExtractionService;
+use App\Libraries\TenderInformationExtractor;
+use App\Libraries\TenderRequirementExtractor;
+use App\Libraries\TenderRequirementSummaryService;
+use App\Libraries\TenderAnalysisMergeService;
+use App\Models\CompanyModel;
+use App\Models\CompanySbuModel;
+use App\Models\CompanyExperienceModel;
+use App\Models\CompanyExpertModel;
+use App\Models\CompanyEquipmentModel;
+use App\Models\ProcurementPackageSbuModel;
+use App\Libraries\TenderReadinessEvaluationService;
+use App\Models\TenderAiSuggestionVersionModel;
+
+class TenderAnalysis extends BaseController
+{
+
+    private function allowedDocumentCategories(): array
+    {
+        return [
+            'general'      => 'Informasi Umum / Uraian Singkat',
+            'ldp'          => 'Lembar Data Pemilihan (LDP)',
+            'ldk'          => 'Lembar Data Kualifikasi (LDK)',
+            'kak'          => 'Kerangka Acuan Kerja (KAK)',
+            'technical'    => 'RKS / Spesifikasi Teknis',
+            'drawing'      => 'Gambar Teknis',
+            'boq'          => 'Daftar Kuantitas dan Harga (BOQ)',
+            'contract'     => 'Rancangan Kontrak',
+            'addendum'     => 'Adendum',
+            'other'        => 'Dokumen Lainnya',
+        ];
+    }
+
+    /**
+     * Mengidentifikasi kategori dokumen berdasarkan isi teks PDF.
+     * Klasifikasi ini hanya menentukan jenis dokumen, bukan menilai persyaratannya.
+     */
+    private function detectDocumentCategory(string $text, string $filename = ''): string
+    {
+        $sample = mb_strtolower(mb_substr($filename . "\n" . $text, 0, 30000, 'UTF-8'), 'UTF-8');
+        $rules = [
+            'addendum' => ['/addendum|adendum|perubahan dokumen pemilihan|perubahan dokumen tender/u'],
+            'ldk' => ['/lembar\s+data\s+kualifikasi|data\s+kualifikasi|persyaratan\s+kualifikasi/u'],
+            'ldp' => ['/lembar\s+data\s+pemilihan|data\s+pemilihan|metode\s+pemilihan/u'],
+            'kak' => ['/kerangka\s+acuan\s+kerja|kak\b|terms\s+of\s+reference/u'],
+            'boq' => ['/daftar\s+kuantitas\s+dan\s+harga|bill\s+of\s+quantity|boq\b|rincian\s+harga/u'],
+            'drawing' => ['/daftar\s+gambar|gambar\s+perencanaan|gambar\s+teknis|denah\s+lantai/u'],
+            'technical' => ['/rencana\s+kerja\s+dan\s+syarat|spesifikasi\s+teknis|persyaratan\s+teknis|rks\b/u'],
+            'contract' => ['/rancangan\s+kontrak|surat\s+perjanjian|syarat\s+umum\s+kontrak|syarat\s+khusus\s+kontrak/u'],
+            'general' => ['/pengumuman\s+pengadaan|informasi\s+paket|uraian\s+singkat\s+pekerjaan/u'],
+        ];
+        foreach ($rules as $category => $patterns) {
+            foreach ($patterns as $pattern) {
+                if (preg_match($pattern, $sample)) {
+                    return $category;
+                }
+            }
+        }
+        return 'other';
+    }
+
+    private function tenderRedirectUrl(
+        int $packageId = 0,
+        int $documentId = 0,
+        string $scenarioId = ''
+    ): string {
+        $params = [];
+
+        if ($packageId > 0) {
+            $params['package_id'] = $packageId;
+        }
+
+        if ($documentId > 0) {
+            $params['document_id'] = $documentId;
+        }
+
+        if ($scenarioId !== '') {
+            $params['skenario'] = $scenarioId;
+        }
+
+        return site_url('tender-analysis') .
+            (!empty($params) ? '?' . http_build_query($params) : '');
+    }
+
+
+
+    /**
+     * Daftar checklist administrasi internal SIPRO.
+     * Daftar ini terpisah dari klausul resmi hasil ekstraksi dokumen tender.
+     */
+    private function adminChecklistItems(): array
+    {
+        return [
+            'nib' => [
+                'nama' => 'Nomor Induk Berusaha (NIB)',
+                'sifat' => 'Wajib',
+                'ketentuan' => 'Periksa dokumen NIB, kesesuaian identitas badan usaha, dan status perizinan yang relevan.',
+            ],
+            'npwp' => [
+                'nama' => 'Nomor Pokok Wajib Pajak (NPWP)',
+                'sifat' => 'Wajib',
+                'ketentuan' => 'Periksa dokumen NPWP dan kesesuaian identitas serta data perpajakan badan usaha.',
+            ],
+            'akta_perusahaan' => [
+                'nama' => 'Akta pendirian dan perubahan perusahaan',
+                'sifat' => 'Wajib',
+                'ketentuan' => 'Periksa akta pendirian dan seluruh perubahan terakhir yang relevan.',
+            ],
+            'pengesahan_ahu' => [
+                'nama' => 'Pengesahan atau pencatatan AHU',
+                'sifat' => 'Wajib',
+                'ketentuan' => 'Periksa bukti pengesahan atau pencatatan badan hukum pada AHU sesuai bentuk badan usaha.',
+            ],
+            'dokumen_perpajakan' => [
+                'nama' => 'Dokumen atau bukti status perpajakan',
+                'sifat' => 'Wajib',
+                'ketentuan' => 'Periksa dokumen atau bukti status perpajakan yang diminta dan masih relevan.',
+            ],
+            'penandatangan_kuasa' => [
+                'nama' => 'Kewenangan penandatangan atau surat kuasa',
+                'sifat' => 'Wajib',
+                'ketentuan' => 'Periksa kewenangan direktur/penandatangan atau kelengkapan surat kuasa apabila dikuasakan.',
+            ],
+            'pakta_integritas' => [
+                'nama' => 'Pakta integritas dan pernyataan peserta',
+                'sifat' => 'Wajib',
+                'ketentuan' => 'Periksa pakta integritas dan seluruh surat pernyataan peserta yang diperlukan.',
+            ],
+            'administrasi_penawaran' => [
+                'nama' => 'Kelengkapan dokumen administrasi penawaran',
+                'sifat' => 'Wajib',
+                'ketentuan' => 'Periksa formulir, surat penawaran, dan dokumen administrasi penawaran lainnya.',
+            ],
+            'jaminan_penawaran' => [
+                'nama' => 'Jaminan penawaran (jika dipersyaratkan)',
+                'sifat' => 'Kondisional',
+                'ketentuan' => 'Periksa jaminan penawaran apabila dipersyaratkan dalam dokumen tender. Jika tidak dipersyaratkan, catat kondisi tersebut pada catatan pemeriksaan.',
+            ],
+        ];
+    }
+
+    public function index()
+    {
+        // Evaluasi kesiapan dijalankan otomatis setiap halaman Bedah Tender
+        // dibuka. Hasil dihitung dari ekstraksi dokumen yang sudah tersimpan
+        // dan profil perusahaan aktif; tidak memicu unggah/ekstraksi PDF ulang.
+        // Flag _generate hanya mengatur penyimpanan snapshot di bagian akhir.
+
+        $packageId = (int) $this->request->getGet('package_id');
+        if ($packageId <= 0) {
+            return redirect()->to(site_url('tender-analysis'))
+                ->with('warning', 'Pilih paket tender dari modul Procurement sebelum menjalankan Generate Bedah Tender.');
+        }
+
+        $requestedDocumentId = (int) $this->request->getGet('document_id');
+        $requestedPage = (int) $this->request->getGet('document_page');
+        $requestedScenarioId = strtolower(trim((string) $this->request->getGet('skenario')));
+        $requestedAiVersionId = (int) $this->request->getGet('ai_version_id');
+
+        $perPage = 10;
+        $currentPage = max(1, $requestedPage);
+
+        $package = null;
+        $document = null;
+        $latestDocument = null;
+        $olderDocuments = [];
+
+        $tenderInformation = [];
+        $mergedAnalysis = null;
+        $documentsForMerge = [];
+        $analysisData = [];
+        $readinessEvaluation = null;
+        $adminChecklistVerifications = [];
+        $adminChecklistVerificationLogs = [];
+        $adminChecklistItems = $this->adminChecklistItems();
+        $companyNib = '';
+        $companyAdministrationDocuments = [];
+
+        $equipmentRequirements = [];
+        $personnelRecommendations = [];
+        $equipmentRecommendations = [];
+        $companyEquipments = [];
+        $companyExperts = [];
+
+        $equipmentVisualSummary = [
+            'Aktif' => 0,
+            'Dicoret' => 0,
+            'Perlu Verifikasi Visual' => 0,
+        ];
+
+        $scenarioList = [];
+        $activeScenarioId = '';
+        $activeScenario = [];
+
+        $scenarioSelectionRequired = false;
+        $scenarioSelectionMessage = '';
+
+        $totalPreviousDocuments = 0;
+        $totalPages = 1;
+
+        $procurementModel = new ProcurementModel();
+        $documentModel = new TenderAnalysisDocumentModel();
+
+        /*
+         * 1. Validasi konteks paket.
+         */
+        if ($packageId > 0) {
+            $package = $procurementModel->getPackageById($packageId);
+
+            if (!$package) {
+                return redirect()->to(site_url('tender-analysis'))
+                    ->with('error', 'Paket tender tidak ditemukan.');
+            }
+        }
+
+        /*
+         * 2. Muat dokumen berdasarkan document_id jika diberikan.
+         */
+        if ($requestedDocumentId > 0) {
+            $requestedDocument = $documentModel->getDocumentById(
+                $requestedDocumentId
+            );
+
+            if (!$requestedDocument) {
+                return redirect()->to(
+                    $this->tenderRedirectUrl(
+                        $packageId,
+                        0,
+                        $requestedScenarioId
+                    )
+                )->with('error', 'Dokumen tender tidak ditemukan.');
+            }
+
+            $documentPackageId = (int) (
+                $requestedDocument['package_id'] ?? 0
+            );
+
+            if (
+                $packageId > 0 &&
+                $documentPackageId !== $packageId
+            ) {
+                return redirect()->to(
+                    $this->tenderRedirectUrl(
+                        $packageId,
+                        0,
+                        $requestedScenarioId
+                    )
+                )->with(
+                    'error',
+                    'Dokumen tidak sesuai dengan paket tender yang dipilih.'
+                );
+            }
+
+            /*
+             * Jika dokumen memiliki paket tetapi URL tidak membawa
+             * package_id, gunakan konteks paket dari dokumen.
+             */
+            if ($packageId <= 0 && $documentPackageId > 0) {
+                $packageId = $documentPackageId;
+                $package = $procurementModel->getPackageById($packageId);
+
+                if (!$package) {
+                    return redirect()->to(site_url('tender-analysis'))
+                        ->with('error', 'Paket tender tidak ditemukan.');
+                }
+            }
+
+            if (
+                ($packageId > 0 && $documentPackageId !== $packageId) ||
+                ($packageId <= 0 && $documentPackageId > 0)
+            ) {
+                return redirect()->to(
+                    $this->tenderRedirectUrl(
+                        $packageId,
+                        0,
+                        $requestedScenarioId
+                    )
+                )->with(
+                    'error',
+                    'Dokumen tidak ditemukan dalam konteks tender ini.'
+                );
+            }
+
+            $document = $requestedDocument;
+        }
+
+        /*
+         * 3. Tentukan konteks dokumen.
+         */
+        $contextPackageId = $packageId > 0 ? $packageId : null;
+
+        $latestDocument = $documentModel->getLatestByPackageContext(
+            $contextPackageId
+        );
+
+        if (empty($document) && !empty($latestDocument)) {
+            $document = $latestDocument;
+        }
+
+        /*
+         * 4. Paginasi dokumen sebelumnya.
+         */
+        $totalPreviousDocuments = $documentModel
+            ->countPreviousByPackageContext($contextPackageId);
+
+        $totalPages = max(
+            1,
+            (int) ceil($totalPreviousDocuments / $perPage)
+        );
+
+        if ($currentPage > $totalPages) {
+            $currentPage = $totalPages;
+        }
+
+        $olderDocuments = $documentModel->getPreviousByPackageContext(
+            $contextPackageId,
+            $perPage,
+            ($currentPage - 1) * $perPage
+        );
+
+        $documents = $latestDocument
+            ? array_merge([$latestDocument], $olderDocuments)
+            : $olderDocuments;
+
+        /*
+         * 5. Baca hasil ekstraksi dokumen terpilih.
+         */
+        if (
+            !empty($document) &&
+            ($document['extraction_status'] ?? '') === 'success' &&
+            !empty($document['extracted_data'])
+        ) {
+            $decodedData = json_decode(
+                $document['extracted_data'],
+                true
+            );
+
+            if (is_array($decodedData)) {
+                $tenderInformation = $decodedData;
+            }
+        }
+
+        // Saran tenaga ahli SIPRO bersifat rekomendasi, bukan syarat wajib tender.
+        // Dibentuk dari jenis/nama/uraian paket dan hanya ditampilkan bila ekstraksi
+        // tidak menemukan kelompok persyaratan tenaga ahli resmi.
+        $recommendationContext = mb_strtolower(implode(' ', array_filter([
+            (string) ($package['name'] ?? ''),
+            (string) ($package['package_name'] ?? ''),
+            (string) ($package['work_name'] ?? ''),
+            (string) ($package['description'] ?? ''),
+            (string) ($package['work_type'] ?? ''),
+            (string) ($tenderInformation['nama_paket'] ?? ''),
+            (string) ($tenderInformation['uraian_pekerjaan'] ?? ''),
+            (string) ($tenderInformation['jenis_pengadaan'] ?? ''),
+            (string) ($tenderInformation['jenis_pekerjaan'] ?? ''),
+        ])), 'UTF-8');
+
+        $recommendationDefinitions = [];
+        if (preg_match('/gedung|bangunan|pemeliharaan|renovasi|rehabilitasi|laboratorium|kantor|sekolah/', $recommendationContext)) {
+            $recommendationDefinitions = [
+                ['position' => 'Site Manager', 'quantity' => 1, 'competency' => 'Koordinasi dan pengendalian pelaksanaan pekerjaan gedung.', 'match' => ['position' => ['site manager']]],
+                ['position' => 'Ahli Teknik Bangunan Gedung', 'quantity' => 1, 'competency' => 'Pengawasan teknis pekerjaan pemeliharaan, perbaikan, dan mutu bangunan.', 'match' => ['any' => ['bangunan gedung', 'gedung']] ],
+                ['position' => 'Ahli K3 Konstruksi', 'quantity' => 1, 'competency' => 'Identifikasi bahaya dan pengendalian risiko keselamatan pekerjaan.', 'match' => ['any' => ['k3', 'keselamatan konstruksi', 'keselamatan dan kesehatan kerja']]],
+                ['position' => 'Pelaksana Lapangan Gedung', 'quantity' => 1, 'competency' => 'Pengendalian pekerjaan harian di lapangan sesuai spesifikasi dan jadwal.', 'match' => ['any' => ['pelaksana lapangan', 'pelaksana gedung']]],
+            ];
+        } elseif (preg_match('/jalan|jembatan|aspal|perkerasan|drainase/', $recommendationContext)) {
+            $recommendationDefinitions = [
+                ['position' => 'Site Manager', 'quantity' => 1, 'competency' => 'Koordinasi pelaksanaan pekerjaan jalan atau jembatan.', 'match' => ['position' => ['site manager']]],
+                ['position' => 'Ahli Teknik Jalan', 'quantity' => 1, 'competency' => 'Pengendalian teknis pekerjaan jalan, perkerasan, dan drainase.', 'match' => ['any' => ['teknik jalan', 'jalan', 'perkerasan']]],
+                ['position' => 'Ahli K3 Konstruksi', 'quantity' => 1, 'competency' => 'Pengendalian risiko keselamatan pekerjaan konstruksi.', 'match' => ['any' => ['k3', 'keselamatan konstruksi']]],
+                ['position' => 'Pelaksana Lapangan', 'quantity' => 1, 'competency' => 'Pengendalian pelaksanaan harian di lapangan.', 'match' => ['any' => ['pelaksana lapangan']]],
+            ];
+        } elseif (preg_match('/air|irigasi|saluran|pipa|sanitasi|bendungan/', $recommendationContext)) {
+            $recommendationDefinitions = [
+                ['position' => 'Site Manager', 'quantity' => 1, 'competency' => 'Koordinasi pelaksanaan pekerjaan sumber daya air.', 'match' => ['position' => ['site manager']]],
+                ['position' => 'Ahli Teknik Sumber Daya Air', 'quantity' => 1, 'competency' => 'Pengendalian teknis pekerjaan air, irigasi, dan saluran.', 'match' => ['any' => ['sumber daya air', 'irigasi', 'air']]],
+                ['position' => 'Ahli K3 Konstruksi', 'quantity' => 1, 'competency' => 'Pengendalian risiko keselamatan pekerjaan konstruksi.', 'match' => ['any' => ['k3', 'keselamatan konstruksi']]],
+                ['position' => 'Pelaksana Lapangan', 'quantity' => 1, 'competency' => 'Pengendalian pelaksanaan harian di lapangan.', 'match' => ['any' => ['pelaksana lapangan']]],
+            ];
+        } elseif ($recommendationContext !== '') {
+            $recommendationDefinitions = [
+                ['position' => 'Site Manager', 'quantity' => 1, 'competency' => 'Koordinasi dan pengendalian pelaksanaan pekerjaan konstruksi.', 'match' => ['position' => ['site manager']]],
+                ['position' => 'Ahli K3 Konstruksi', 'quantity' => 1, 'competency' => 'Identifikasi bahaya dan pengendalian risiko keselamatan pekerjaan.', 'match' => ['any' => ['k3', 'keselamatan konstruksi']]],
+                ['position' => 'Pelaksana Lapangan', 'quantity' => 1, 'competency' => 'Pengendalian pekerjaan harian di lapangan.', 'match' => ['any' => ['pelaksana lapangan']]],
+            ];
+        }
+
+        $recommendationUserId = (int) session()->get('user_id');
+        $recommendationCompanyExperts = [];
+        if ($recommendationUserId > 0) {
+            $recommendationCompany = (new CompanyModel())->findByUserId($recommendationUserId);
+            if (!empty($recommendationCompany['id'])) {
+                $recommendationCompanyExperts = (new CompanyExpertModel())->getByCompany((int) $recommendationCompany['id']);
+            }
+        }
+        $today = date('Y-m-d');
+        foreach ($recommendationDefinitions as $definition) {
+            $matchedExperts = [];
+            foreach ($recommendationCompanyExperts as $expert) {
+                if (($expert['status'] ?? '') !== 'active') continue;
+                $positionText = mb_strtolower(trim((string) ($expert['position'] ?? '')), 'UTF-8');
+                $combinedText = mb_strtolower(implode(' ', [
+                    (string) ($expert['position'] ?? ''), (string) ($expert['expertise'] ?? ''),
+                    (string) ($expert['skk_name'] ?? ''), (string) ($expert['skk_code'] ?? ''),
+                ]), 'UTF-8');
+                $matchedByPosition = false;
+                foreach (($definition['match']['position'] ?? []) as $keyword) {
+                    if (strpos($positionText, $keyword) !== false) { $matchedByPosition = true; break; }
+                }
+                $matchedByCompetency = false;
+                if (!$matchedByPosition) {
+                    foreach (($definition['match']['any'] ?? []) as $keyword) {
+                        if (strpos($combinedText, $keyword) !== false) { $matchedByCompetency = true; break; }
+                    }
+                }
+                if (!$matchedByPosition && !$matchedByCompetency) continue;
+                $validUntil = trim((string) ($expert['valid_until'] ?? ''));
+                $expert['_recommendation_match'] = $matchedByPosition ? 'Jabatan profil sesuai' : 'Kompetensi profil berkaitan';
+                $expert['_certificate_status'] = $validUntil === '' ? 'Masa berlaku belum tercatat' : ($validUntil < $today ? 'Sertifikat kedaluwarsa' : 'Sertifikat masih berlaku');
+                $matchedExperts[] = $expert;
+            }
+            $definition['candidates'] = $matchedExperts;
+            $personnelRecommendations[] = $definition;
+        }
+
+
+        /*
+         * 6. Gabungkan dokumen tender.
+         */
+        if (!empty($document)) {
+            if ($packageId > 0) {
+                $documentsForMerge = $documentModel->getByPackageContext(
+                    $packageId
+                );
+            } else {
+                $documentsForMerge = [$document];
+            }
+
+            if (!empty($documentsForMerge)) {
+                $mergeService = new TenderAnalysisMergeService();
+
+                $mergedAnalysis = $mergeService->merge(
+                    $documentsForMerge,
+                    $requestedScenarioId !== ''
+                        ? $requestedScenarioId
+                        : null
+                );
+            }
+        }
+
+        /*
+         * 7. Tentukan skenario aktif dan sumber data analisis.
+         */
+        $scenarioList = is_array($mergedAnalysis['daftar_skenario'] ?? null)
+            ? $mergedAnalysis['daftar_skenario']
+            : [];
+
+        $activeScenarioId = (string) (
+            $mergedAnalysis['skenario_aktif_id'] ?? ''
+        );
+
+        $activeScenario = is_array($mergedAnalysis['skenario_aktif'] ?? null)
+            ? $mergedAnalysis['skenario_aktif']
+            : [];
+
+        /*
+         * Jika terdapat lebih dari satu skenario dan pengguna belum
+         * memilih secara eksplisit, jangan gunakan skenario bawaan.
+         */
+        $scenarioSelectionRequired = (
+            count($scenarioList) > 1 &&
+            $requestedScenarioId === ''
+        );
+
+        if ($scenarioSelectionRequired) {
+            $activeScenarioId = '';
+            $activeScenario = [];
+
+            $scenarioSelectionMessage =
+                'Tender ini memiliki beberapa skenario kualifikasi. ' .
+                'Silakan pilih skenario terlebih dahulu sebelum ' .
+                'melihat hasil analisis dan evaluasi kesiapan perusahaan.';
+
+            /*
+             * Kosongkan sumber persyaratan analisis agar hasil merge
+             * skenario bawaan tidak dipakai secara tidak sengaja.
+             */
+            $analysisData = [];
+        } else {
+            $analysisData = is_array($mergedAnalysis)
+                ? $mergedAnalysis
+                : $tenderInformation;
+        }
+
+        /*
+         * 8. Ambil seluruh persyaratan peralatan untuk view.
+         *
+         * Tidak bergantung pada keberadaan data perusahaan.
+         * Ketika skenario belum dipilih, persyaratan tetap kosong.
+         */
+        $equipmentRequirements = is_array(
+            $analysisData['persyaratan_peralatan'] ?? null
+        )
+            ? $analysisData['persyaratan_peralatan']
+            : [];
+
+        /*
+         * Saran Peralatan SIPRO hanya digunakan bila tidak ada persyaratan
+         * peralatan resmi hasil analisis. Saran tidak menjadi syarat tender.
+         */
+        $equipmentRecommendationDefinitions = [];
+        if (!$scenarioSelectionRequired && empty($equipmentRequirements)) {
+            if (preg_match('/gedung|bangunan|pemeliharaan|renovasi|rehabilitasi|laboratorium|kantor|sekolah/', $recommendationContext)) {
+                $equipmentRecommendationDefinitions = [
+                    ['name' => 'Perancah / Scaffolding', 'purpose' => 'Akses kerja di ketinggian untuk perbaikan plafon, dinding, instalasi, dan pengecatan.', 'keywords' => ['scaffold', 'scaffolding', 'perancah', 'steiger']],
+                    ['name' => 'Tangga kerja', 'purpose' => 'Akses pekerjaan ringan pada area plafon, lampu, dan bagian bangunan yang lebih tinggi.', 'keywords' => ['tangga', 'ladder']],
+                    ['name' => 'Mesin bor dan gerinda', 'purpose' => 'Pengeboran, pembukaan jalur instalasi, dan pemotongan material untuk pekerjaan perbaikan.', 'keywords' => ['bor', 'drill', 'gerinda', 'grinder']],
+                    ['name' => 'Concrete mixer / molen', 'purpose' => 'Pencampuran beton atau mortar untuk pekerjaan perbaikan setempat bila diperlukan.', 'keywords' => ['mixer', 'molen', 'concrete mixer']],
+                    ['name' => 'Mesin las', 'purpose' => 'Perbaikan atau fabrikasi komponen logam dan rangka bila diperlukan.', 'keywords' => ['las', 'welding']],
+                    ['name' => 'Genset', 'purpose' => 'Sumber listrik cadangan apabila pasokan listrik di area kerja terbatas.', 'keywords' => ['genset', 'generator']],
+                    ['name' => 'Pompa air', 'purpose' => 'Pengurasan genangan dan dukungan pekerjaan pemeliharaan instalasi air.', 'keywords' => ['pompa', 'water pump']],
+                ];
+            } elseif (preg_match('/jalan|jembatan|aspal|perkerasan|drainase/', $recommendationContext)) {
+                $equipmentRecommendationDefinitions = [
+                    ['name' => 'Excavator', 'purpose' => 'Pekerjaan galian dan penanganan material sesuai lingkup pekerjaan.', 'keywords' => ['excavator', 'ekskavator']],
+                    ['name' => 'Dump truck', 'purpose' => 'Pengangkutan material dan sisa pekerjaan.', 'keywords' => ['dump truck', 'dumptruck']],
+                    ['name' => 'Vibro roller / baby roller', 'purpose' => 'Pemadatan tanah dasar dan lapisan perkerasan sesuai metode kerja.', 'keywords' => ['roller', 'vibro']],
+                    ['name' => 'Concrete cutter', 'purpose' => 'Pemotongan perkerasan untuk pekerjaan sambungan atau perbaikan setempat.', 'keywords' => ['concrete cutter', 'cutter']],
+                    ['name' => 'Water tanker', 'purpose' => 'Penyiraman dan pengendalian kadar air saat pemadatan.', 'keywords' => ['water tanker', 'tangki air']],
+                ];
+            } elseif (preg_match('/air|irigasi|saluran|pipa|sanitasi|bendungan/', $recommendationContext)) {
+                $equipmentRecommendationDefinitions = [
+                    ['name' => 'Excavator', 'purpose' => 'Pekerjaan galian dan pembentukan saluran bila diperlukan.', 'keywords' => ['excavator', 'ekskavator']],
+                    ['name' => 'Dump truck', 'purpose' => 'Pengangkutan material dan hasil galian.', 'keywords' => ['dump truck', 'dumptruck']],
+                    ['name' => 'Pompa air', 'purpose' => 'Pengurasan, pemindahan, atau pengendalian aliran air sementara.', 'keywords' => ['pompa', 'water pump']],
+                    ['name' => 'Concrete mixer / molen', 'purpose' => 'Pencampuran beton atau mortar untuk pekerjaan struktur dan perbaikan.', 'keywords' => ['mixer', 'molen', 'concrete mixer']],
+                ];
+            } elseif ($recommendationContext !== '') {
+                $equipmentRecommendationDefinitions = [
+                    ['name' => 'Excavator', 'purpose' => 'Dukungan pekerjaan galian dan pemindahan material bila dibutuhkan.', 'keywords' => ['excavator', 'ekskavator']],
+                    ['name' => 'Dump truck', 'purpose' => 'Pengangkutan material dan sisa pekerjaan.', 'keywords' => ['dump truck', 'dumptruck']],
+                    ['name' => 'Genset', 'purpose' => 'Sumber listrik cadangan untuk mendukung pekerjaan lapangan.', 'keywords' => ['genset', 'generator']],
+                    ['name' => 'Pompa air', 'purpose' => 'Pengurasan genangan dan dukungan pekerjaan lapangan.', 'keywords' => ['pompa', 'water pump']],
+                ];
+            }
+        }
+
+        /*
+         * 9. Hitung ringkasan status visual peralatan.
+         */
+        foreach ($equipmentRequirements as $equipment) {
+            if (!is_array($equipment)) {
+                continue;
+            }
+
+            $visualStatus = trim((string) (
+                $equipment['status_visual'] ?? ''
+            ));
+
+            if (strcasecmp($visualStatus, 'Aktif') === 0) {
+                $equipmentVisualSummary['Aktif']++;
+            } elseif (strcasecmp($visualStatus, 'Dicoret') === 0) {
+                $equipmentVisualSummary['Dicoret']++;
+            } else {
+                $equipmentVisualSummary['Perlu Verifikasi Visual']++;
+            }
+        }
+
+        /*
+         * 10. Log pemeriksaan jumlah persyaratan peralatan.
+         */
+        log_message(
+            'debug',
+            'DEBUG BEDAH TENDER EQUIPMENT COUNT: ' .
+            count($equipmentRequirements)
+        );
+
+        foreach ($equipmentRequirements as $index => $item) {
+            if (!is_array($item)) {
+                continue;
+            }
+
+            log_message('debug', sprintf(
+                'DEBUG BEDAH TENDER EQUIPMENT [%d]: %s | ID: %s | VISUAL: %s',
+                $index,
+                $item['nama'] ?? '-',
+                $item['status_identifikasi'] ?? '-',
+                $item['status_visual'] ?? '-'
+            ));
+        }
+
+        /*
+         * 11. Evaluasi kesiapan perusahaan.
+         *
+         * Evaluasi tidak dijalankan ketika pengguna belum memilih
+         * salah satu skenario yang tersedia.
+         */
+        $hasSuccessfulTenderDocument = (
+            !empty($document) &&
+            ($document['extraction_status'] ?? '') === 'success'
+        );
+
+        /*
+         * Persyaratan kualifikasi dari data paket LPSE dapat dievaluasi
+         * walaupun belum ada dokumen teknis yang berhasil diekstrak.
+         * Dokumen tetap menjadi sumber khusus persyaratan teknis pekerjaan.
+         */
+        log_message('error', '[SIPRO READINESS TRACE] Gate: ' . json_encode([
+            'package_id' => $packageId,
+            'requested_scenario_id' => $requestedScenarioId,
+            'active_scenario_id' => $activeScenarioId,
+            'scenario_count' => count($scenarioList),
+            'scenario_selection_required' => $scenarioSelectionRequired,
+            'document_id' => (int) ($document['id'] ?? 0),
+            'document_extraction_status' => $document['extraction_status'] ?? null,
+            'has_successful_document' => $hasSuccessfulTenderDocument,
+            'analysis_data_is_array' => is_array($analysisData),
+            'analysis_data_keys' => array_slice(array_keys(is_array($analysisData) ? $analysisData : []), 0, 35),
+        ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+
+        if (
+            !$scenarioSelectionRequired &&
+            ($packageId > 0 || $hasSuccessfulTenderDocument)
+        ) {
+            $userId = (int) session()->get('user_id');
+            log_message('error', '[SIPRO READINESS TRACE] Session user_id=' . $userId);
+
+            if ($userId > 0) {
+                $companyModel = new CompanyModel();
+                $company = $companyModel->findByUserId($userId);
+                log_message('error', '[SIPRO READINESS TRACE] Company lookup: ' . json_encode([
+                    'found' => !empty($company),
+                    'company_id' => is_array($company) ? ($company['id'] ?? null) : null,
+                    'company_data_type' => gettype($company),
+                ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+
+                if (!empty($company) && !empty($company['id'])) {
+                    $companyId = (int) $company['id'];
+
+                    $companySbus = (new CompanySbuModel())
+                        ->getByCompany($companyId);
+
+                    $companyExperiences = (new CompanyExperienceModel())
+                        ->getByCompany($companyId);
+
+                    $companyExperts = (new CompanyExpertModel())
+                        ->getByCompany($companyId);
+
+                    /*
+                     * Ambil riwayat pengalaman per tenaga ahli.
+                     */
+                    $expertExperienceRows = \Config\Database::connect()
+                        ->table('company_expert_experiences')
+                        ->select('company_expert_experiences.*')
+                        ->join(
+                            'company_experts',
+                            'company_experts.id = company_expert_experiences.company_expert_id'
+                        )
+                        ->where('company_experts.company_id', $companyId)
+                        ->where('company_experts.status', 'active')
+                        ->get()
+                        ->getResultArray();
+
+                    $expertExperiences = [];
+
+                    foreach ($expertExperienceRows as $expertExperience) {
+                        $expertId = (int) (
+                            $expertExperience['company_expert_id'] ?? 0
+                        );
+
+                        if ($expertId <= 0) {
+                            continue;
+                        }
+
+                        $expertExperiences[$expertId][] = $expertExperience;
+                    }
+
+                    $companyEquipments = (new CompanyEquipmentModel())
+                        ->getByCompany($companyId);
+                    $companyEquipments = is_array($companyEquipments)
+                        ? $companyEquipments
+                        : [];
+
+                    $packageSbus = [];
+
+                    if ($packageId > 0) {
+                        $packageSbuModel = new ProcurementPackageSbuModel();
+
+                        $packageSbus = $packageSbuModel->getByPackage(
+                            $packageId
+                        );
+                    }
+
+                    /*
+                     * Persyaratan administrasi.
+                     */
+                    $administrationRequirements = is_array(
+                        $analysisData['persyaratan_administrasi'] ?? null
+                    )
+                        ? $analysisData['persyaratan_administrasi']
+                        : [];
+
+                    // Hanya klausul yang benar-benar diekstrak dari dokumen PDF
+                    // yang boleh menjadi persyaratan administrasi dan masuk skor.
+                    // Checklist paket/internal tidak boleh disisipkan sebagai
+                    // persyaratan tender ketika ekstraksi belum menemukan klausul.
+                    $administrationPackageId = $packageId > 0
+                        ? $packageId
+                        : (int) ($package['id'] ?? 0);
+
+                    log_message('debug', 'ADMIN READINESS INPUT: ' . json_encode([
+                        'package_id' => $administrationPackageId,
+                        'requirements_count' => count($administrationRequirements),
+                        'requirements_codes' => array_values(array_map(
+                            static fn ($item) => $item['kode'] ?? '',
+                            array_filter($administrationRequirements, 'is_array')
+                        )),
+                    ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+
+                    /*
+                     * Persyaratan tenaga ahli.
+                     */
+                    $personnelRequirements = is_array(
+                        $analysisData['persyaratan_tenaga_ahli'] ?? null
+                    )
+                        ? $analysisData['persyaratan_tenaga_ahli']
+                        : [];
+
+                    /*
+                     * Persyaratan SBU.
+                     */
+                    $sbuExtractionRequirements = is_array(
+                        $analysisData['persyaratan_sbu'] ?? null
+                    )
+                        ? $analysisData['persyaratan_sbu']
+                        : [];
+
+                    /*
+                     * Persyaratan pengalaman.
+                     */
+                    $experienceRequirements = is_array(
+                        $analysisData['persyaratan_pengalaman'] ?? null
+                    )
+                        ? $analysisData['persyaratan_pengalaman']
+                        : [];
+
+                    // Persyaratan pengalaman hanya berasal dari ekstraksi PDF.
+                    // Data paket LPSE tidak dipakai sebagai fallback persyaratan,
+                    // agar sumber dan bukti klausul tetap konsisten.
+
+                    /*
+                     * Jalankan evaluasi kesiapan.
+                     */
+                    $db = \Config\Database::connect();
+                    $administrationProfileDocuments = [];
+                    if ($db->tableExists('company_administration_documents')) {
+                        $administrationProfileDocuments = $db->table('company_administration_documents')
+                            ->where('company_id', $companyId)
+                            ->groupStart()
+                                ->where('procurement_package_id', null)
+                                ->orWhere('procurement_package_id', $packageId)
+                            ->groupEnd()
+                            ->orderBy('updated_at', 'DESC')
+                            ->get()
+                            ->getResultArray();
+                    }
+
+                    // Checklist internal tetap ditampilkan pada tabel administrasi,
+                    // tetapi bukan klausul tender dan tidak boleh masuk skor kesiapan
+                    // maupun Persentase Pemenuhan Terukur sebagai administrasi resmi.
+                    $readinessAdministrationRequirements = array_values(array_filter(
+                        $administrationRequirements,
+                        static function ($requirement): bool {
+                            return is_array($requirement)
+                                && empty($requirement['_source_internal_checklist']);
+                        }
+                    ));
+
+                    $readinessService = new TenderReadinessEvaluationService();
+
+                    log_message('error', '[SIPRO READINESS TRACE] Inputs: ' . json_encode([
+                        'company_id' => $companyId,
+                        'company_sbu_count' => is_array($companySbus) ? count($companySbus) : null,
+                        'company_experience_count' => is_array($companyExperiences) ? count($companyExperiences) : null,
+                        'company_expert_count' => is_array($companyExperts) ? count($companyExperts) : null,
+                        'company_equipment_count' => count($companyEquipments),
+                        'tender_sbu_requirement_count' => count($sbuExtractionRequirements),
+                        'tender_personnel_requirement_count' => count($personnelRequirements),
+                        'tender_experience_requirement_count' => count($experienceRequirements),
+                        'tender_admin_requirement_count' => count($readinessAdministrationRequirements),
+                        'tender_equipment_requirement_count' => count($equipmentRequirements),
+                    ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+
+                    $readinessEvaluation = $readinessService->evaluate([
+                        'package' => is_array($package) ? $package : [],
+                        'package_sbus' => $packageSbus,
+                        'company' => $company,
+                        'sbus' => $companySbus,
+                        'experiences' => $companyExperiences,
+                        'experts' => $companyExperts,
+                        'expert_experiences' => $expertExperiences,
+                        'equipments' => $companyEquipments,
+                        'requirements' => $readinessAdministrationRequirements,
+                        'company_administration_documents' => $administrationProfileDocuments,
+                        'sbu_extraction_requirements' => $sbuExtractionRequirements,
+                        'experience_requirements' => $experienceRequirements,
+                        'personnel_requirements' => $personnelRequirements,
+                        'equipment_requirements' => $equipmentRequirements,
+                        'personnel_qualification_group' =>
+                            $analysisData['kualifikasi_peserta']['kelompok'] ?? null,
+                        'personnel_qualification_status' =>
+                            $analysisData['kualifikasi_peserta']['status'] ?? null,
+                    ]);
+
+                    log_message('error', '[SIPRO READINESS TRACE] Evaluator result: ' . json_encode([
+                        'is_array' => is_array($readinessEvaluation),
+                        'status' => is_array($readinessEvaluation) ? ($readinessEvaluation['status'] ?? null) : null,
+                        'score' => is_array($readinessEvaluation) ? ($readinessEvaluation['score'] ?? null) : null,
+                        'summary' => is_array($readinessEvaluation) ? ($readinessEvaluation['summary'] ?? null) : null,
+                        'component_keys' => is_array($readinessEvaluation) ? array_keys($readinessEvaluation['components'] ?? []) : [],
+                    ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+                } else {
+                    log_message('error', '[SIPRO READINESS TRACE] SKIP: company record tidak ditemukan untuk session user_id=' . $userId);
+                }
+            } else {
+                log_message('error', '[SIPRO READINESS TRACE] SKIP: session user_id kosong atau nol.');
+            }
+        } else {
+            log_message('error', '[SIPRO READINESS TRACE] SKIP: ' . json_encode([
+                'scenario_selection_required' => $scenarioSelectionRequired,
+                'package_id' => $packageId,
+                'has_successful_document' => $hasSuccessfulTenderDocument,
+            ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+        }
+
+        /*
+         * Cocokkan rekomendasi dengan inventaris peralatan perusahaan.
+         * Jika belum ada inventaris cocok, rekomendasi tetap ditampilkan.
+         */
+        foreach ($equipmentRecommendationDefinitions as $equipmentDefinition) {
+            $matchedInventory = [];
+            foreach ($companyEquipments as $companyEquipment) {
+                if (!is_array($companyEquipment)) {
+                    continue;
+                }
+
+                $inventoryText = trim(implode(' ', [
+                    (string) ($companyEquipment['equipment_name'] ?? ''),
+                    (string) ($companyEquipment['brand'] ?? ''),
+                    (string) ($companyEquipment['model'] ?? ''),
+                    (string) ($companyEquipment['description'] ?? ''),
+                ]));
+                $inventoryName = mb_strtolower($inventoryText, 'UTF-8');
+                $inventoryName = preg_replace('/[^\p{L}\p{N}]+/u', ' ', $inventoryName) ?? $inventoryName;
+                $inventoryName = trim(preg_replace('/\s+/u', ' ', $inventoryName) ?? $inventoryName);
+
+                // Concrete mixer truck tidak otomatis disamakan dengan molen/stationary mixer.
+                // Keduanya berbeda jenis alat dan metode penggunaannya.
+                $recommendationName = mb_strtolower(trim((string) ($equipmentDefinition['name'] ?? '')), 'UTF-8');
+                if (
+                    (strpos($recommendationName, 'concrete mixer') !== false || strpos($recommendationName, 'molen') !== false)
+                    && preg_match('/(?:^|\s)(?:concrete mixer truck|truck mixer)(?:$|\s)/u', $inventoryName)
+                ) {
+                    continue;
+                }
+
+                foreach (($equipmentDefinition['keywords'] ?? []) as $keyword) {
+                    $keywordNormalized = mb_strtolower(trim((string) $keyword), 'UTF-8');
+                    $keywordNormalized = preg_replace('/[^\p{L}\p{N}]+/u', ' ', $keywordNormalized) ?? $keywordNormalized;
+                    $keywordNormalized = trim(preg_replace('/\s+/u', ' ', $keywordNormalized) ?? $keywordNormalized);
+                    if ($keywordNormalized === '') {
+                        continue;
+                    }
+
+                    // Cocokkan frasa/kata utuh, bukan substring. Ini mencegah
+                    // kata pendek seperti "las" cocok dengan bagian kata lain.
+                    $pattern = '/(?:^|\s)' . preg_quote($keywordNormalized, '/') . '(?:$|\s)/u';
+                    if (preg_match($pattern, $inventoryName) === 1) {
+                        $matchedInventory[] = $companyEquipment;
+                        break;
+                    }
+                }
+            }
+            $equipmentDefinition['candidates'] = $matchedInventory;
+            $equipmentRecommendations[] = $equipmentDefinition;
+        }
+
+        /*
+         * 12. Muat Saran AI yang sudah tersimpan.
+         *
+         * Generate tidak dijalankan otomatis saat halaman dibuka.
+         * Snapshot yang tersimpan tidak difilter ulang.
+         */
+        $aiSuggestionVersionModel = new TenderAiSuggestionVersionModel();
+
+        $aiSuggestionHistory = [];
+        $aiSuggestionRecord = null;
+        $aiSuggestionIsSaved = false;
+        $aiSuggestionSourceDocuments = [];
+        $aiSuggestions = [];
+
+        /*
+         * Jangan mengambil versi AI jika skenario belum dipilih.
+         */
+        if (
+            !$scenarioSelectionRequired &&
+            !empty($document) &&
+            (int) ($document['id'] ?? 0) > 0
+        ) {
+            if ($requestedAiVersionId > 0) {
+                $aiSuggestionRecord = $aiSuggestionVersionModel->getVersionByContext(
+                    $requestedAiVersionId,
+                    $packageId,
+                    (int) $document['id'],
+                    $activeScenarioId
+                );
+            }
+
+            if (!$aiSuggestionRecord) {
+                $aiSuggestionRecord = $aiSuggestionVersionModel->getLatestForContext(
+                    $packageId,
+                    (int) $document['id'],
+                    $activeScenarioId
+                );
+            }
+
+            $aiSuggestionHistory = $aiSuggestionVersionModel->getHistoryForContext(
+                $packageId,
+                (int) $document['id'],
+                20,
+                $activeScenarioId
+            );
+        }
+
+        /*
+         * Baca snapshot versi AI yang tersimpan.
+         */
+        if (!empty($aiSuggestionRecord)) {
+            $storedSuggestions = json_decode(
+                (string) ($aiSuggestionRecord['suggestion_data'] ?? ''),
+                true
+            );
+
+            if (is_array($storedSuggestions)) {
+                $aiSuggestions = $storedSuggestions;
+                $aiSuggestionIsSaved = true;
+            }
+
+            $storedSourceIds = json_decode(
+                (string) ($aiSuggestionRecord['source_document_ids'] ?? '[]'),
+                true
+            );
+
+            if (is_array($storedSourceIds)) {
+                foreach ($storedSourceIds as $sourceId) {
+                    $sourceId = (int) $sourceId;
+
+                    if ($sourceId <= 0) {
+                        continue;
+                    }
+
+                    $sourceRow = $documentModel->getDocumentById($sourceId);
+
+                    if ($sourceRow) {
+                        $aiSuggestionSourceDocuments[] = $sourceRow;
+                    }
+                }
+            }
+        }
+
+        /*
+         * Snapshot yang tersimpan ditampilkan apa adanya.
+         * Jangan jalankan RelevanceGuard atau RegulatoryEngine di sini.
+         */
+        $aiSuggestionVersion = is_array($aiSuggestionRecord)
+            ? $aiSuggestionRecord
+            : null;
+
+        /*
+         * 12A. Muat status checklist administrasi internal perusahaan.
+         * Data ini terpisah dari klausul resmi hasil ekstraksi tender.
+         */
+        $currentUserId = (int) session()->get('user_id');
+        $currentCompany = null;
+
+        if ($currentUserId > 0) {
+            $currentCompany = (new CompanyModel())->findByUserId($currentUserId);
+        }
+
+        if (!empty($currentCompany['id'])) {
+            $companyNib = trim((string) ($currentCompany['nib'] ?? ''));
+            $db = \Config\Database::connect();
+
+            // Ambil status dokumen dari Profil Perusahaan. Untuk dokumen umum,
+            // ambil yang procurement_package_id NULL dan dokumen khusus paket aktif.
+            if ($db->tableExists('company_administration_documents')) {
+                $companyAdministrationDocuments = $db->table('company_administration_documents')
+                    ->where('company_id', (int) $currentCompany['id'])
+                    ->groupStart()
+                        ->where('procurement_package_id', null)
+                        ->orWhere('procurement_package_id', $packageId)
+                    ->groupEnd()
+                    ->orderBy('updated_at', 'DESC')
+                    ->get()
+                    ->getResultArray();
+            }
+
+            if ($packageId > 0 && $db->tableExists('company_admin_checklist_verifications')) {
+                $verificationRows = $db
+                    ->table('company_admin_checklist_verifications')
+                    ->where('company_id', (int) $currentCompany['id'])
+                    ->where('package_id', $packageId)
+                    ->get()
+                    ->getResultArray();
+
+                foreach ($verificationRows as $verificationRow) {
+                    $key = trim((string) ($verificationRow['item_key'] ?? ''));
+                    if ($key !== '' && isset($adminChecklistItems[$key])) {
+                        $adminChecklistVerifications[$key] = $verificationRow;
+                    }
+                }
+
+                if ($db->tableExists('company_admin_checklist_verification_logs')) {
+                    $historyRows = $db
+                        ->table('company_admin_checklist_verification_logs')
+                        ->where('company_id', (int) $currentCompany['id'])
+                        ->where('package_id', $packageId)
+                        ->orderBy('changed_at', 'DESC')
+                        ->get()
+                        ->getResultArray();
+
+                    foreach ($historyRows as $historyRow) {
+                        $key = trim((string) ($historyRow['item_key'] ?? ''));
+                        if ($key !== '' && isset($adminChecklistItems[$key])) {
+                            $adminChecklistVerificationLogs[$key][] = $historyRow;
+                        }
+                    }
+                }
+            }
+        }
+
+        /*
+         * 13. Kirim seluruh data ke view.
+         */
+        $data = [
+            'title'                       => 'Bedah Tender',
+            'currentPage'                 => 'tender-analysis',
+
+            'package'                     => $package,
+            'packageId'                   => $packageId,
+
+            'documents'                   => $documents,
+            'document'                    => $document,
+            'documentId'                  => (int) ($document['id'] ?? 0),
+            'latestDocument'              => $latestDocument,
+            'olderDocuments'              => $olderDocuments,
+            'documentCurrentPage'         => $currentPage,
+            'documentPerPage'             => $perPage,
+            'documentTotalPages'          => $totalPages,
+            'documentTotalPrevious'       => $totalPreviousDocuments,
+            'documentCategories'          => $this->allowedDocumentCategories(),
+
+            'tenderInformation'           => $tenderInformation,
+            'mergedAnalysis'              => $mergedAnalysis,
+
+            'scenarioList'                => $scenarioList,
+            'activeScenarioId'            => $activeScenarioId,
+            'activeScenario'              => $activeScenario,
+            'scenarioSelectionRequired'   => $scenarioSelectionRequired,
+            'scenarioSelectionMessage'    => $scenarioSelectionMessage,
+
+            'equipmentRequirements'       => $equipmentRequirements,
+            'equipmentVisualSummary'      => $equipmentVisualSummary,
+            'equipmentRecommendations'    => $equipmentRecommendations,
+            'personnelRecommendations'    => $personnelRecommendations,
+
+            'readinessEvaluation'         => $readinessEvaluation,
+            'companyExperts'              => $companyExperts,
+            'adminChecklistVerifications' => $adminChecklistVerifications,
+            'adminChecklistVerificationLogs' => $adminChecklistVerificationLogs,
+            'adminChecklistItems'         => $adminChecklistItems,
+            'companyNib'                  => $companyNib,
+            'companyProfile'              => $currentCompany,
+            'companyAdministrationDocuments' => $companyAdministrationDocuments,
+
+            'aiSuggestions'               => $aiSuggestions,
+            'aiSuggestionVersion'         => $aiSuggestionVersion,
+            'aiSuggestionHistory'         => $aiSuggestionHistory,
+            'aiSuggestionIsSaved'         => $aiSuggestionIsSaved,
+            'aiSuggestionSourceDocuments' => $aiSuggestionSourceDocuments,
+            'requestedAiVersionId'        => $requestedAiVersionId,
+        ];
+
+        // Skor pemenuhan terukur dihitung oleh layanan bersama yang juga
+        // dipakai Money Finder. Nilai ini ikut disimpan di snapshot Generate.
+        $sharedMeasuredScoreService = new \App\Libraries\MeasuredFulfillmentScoreService();
+        $data['measuredFulfillment'] = $sharedMeasuredScoreService->calculate(
+            $data,
+            null,
+            (string) ($activeScenarioId ?? $requestedScenarioId)
+        );
+
+        // Status Generate disimpan per paket, perusahaan, dan skenario.
+        $generationDb = \Config\Database::connect();
+        $generationTableReady = $generationDb->tableExists('tender_analysis_generations');
+        $generationCompanyId = (int) ($currentCompany['id'] ?? 0);
+        $generationScenarioId = trim((string) ($activeScenarioId ?? '')) !== '' ? (string) $activeScenarioId : $requestedScenarioId;
+        $generationFingerprint = $this->tenderAnalysisInputFingerprint($packageId, $generationCompanyId);
+        $generationRow = null;
+
+        if ($generationTableReady) {
+            $generationRow = $generationDb->table('tender_analysis_generations')
+                ->where('package_id', $packageId)
+                ->where('company_id', $generationCompanyId)
+                ->where('scenario_id', $generationScenarioId)
+                ->get()->getRowArray();
+        }
+
+        $isGenerateRequest = (string) $this->request->getGet('_generate') === '1';
+        if ($isGenerateRequest) {
+            if ($scenarioSelectionRequired) {
+                return redirect()->to($this->tenderRedirectUrl($packageId, $requestedDocumentId, ''))
+                    ->with('error', 'Pilih skenario tender terlebih dahulu sebelum Generate.');
+            }
+
+            if (!$generationTableReady) {
+                return redirect()->to($this->tenderRedirectUrl($packageId, $requestedDocumentId, $generationScenarioId))
+                    ->with('error', 'Tabel penyimpanan Generate belum tersedia. Jalankan file SQL patch SIPRO Generate terlebih dahulu.');
+            }
+
+            $snapshotJson = json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
+            if ($snapshotJson === false) {
+                return redirect()->to($this->tenderRedirectUrl($packageId, $requestedDocumentId, $generationScenarioId))
+                    ->with('error', 'Hasil analisis tidak dapat disiapkan untuk disimpan.');
+            }
+
+            $saveRow = [
+                'package_id' => $packageId,
+                'company_id' => $generationCompanyId,
+                'scenario_id' => $generationScenarioId,
+                'generated_by' => (int) session()->get('user_id'),
+                'input_fingerprint' => $generationFingerprint,
+                'result_data' => $snapshotJson,
+                'generated_at' => date('Y-m-d H:i:s'),
+                'updated_at' => date('Y-m-d H:i:s'),
+            ];
+
+            $generationDb->transBegin();
+            try {
+                if ($generationRow) {
+                    $generationDb->table('tender_analysis_generations')
+                        ->where('id', (int) $generationRow['id'])->update($saveRow);
+                } else {
+                    $generationDb->table('tender_analysis_generations')->insert($saveRow);
+                }
+
+                if ($generationDb->transStatus() === false) {
+                    throw new \RuntimeException('Database menolak penyimpanan hasil Generate.');
+                }
+                $generationDb->transCommit();
+            } catch (\Throwable $e) {
+                $generationDb->transRollback();
+                log_message('error', 'Bedah Tender Generate gagal: ' . $e->getMessage());
+                return redirect()->to($this->tenderRedirectUrl($packageId, $requestedDocumentId, $generationScenarioId))
+                    ->with('error', 'Generate gagal disimpan. Hasil sebelumnya tetap dipertahankan.');
+            }
+
+            return redirect()->to($this->tenderRedirectUrl($packageId, $requestedDocumentId, $generationScenarioId))
+                ->with('success', 'Generate Bedah Tender berhasil. Seluruh hasil evaluasi telah disimpan.');
+        }
+
+        $analysisGenerated = false;
+        $analysisStale = false;
+        $analysisGeneratedAt = null;
+
+        if ($generationRow) {
+            $savedResult = json_decode((string) ($generationRow['result_data'] ?? ''), true);
+            if (is_array($savedResult)) {
+                // Pertahankan hasil evaluasi dari Generate terakhir, tetapi perbarui
+                // metadata daftar dokumen agar unggahan terbaru tetap terlihat.
+                $liveMetadataKeys = [
+                    'package', 'packageId', 'documents', 'document', 'documentId',
+                    'latestDocument', 'olderDocuments', 'documentCurrentPage',
+                    'documentPerPage', 'documentTotalPages', 'documentTotalPrevious',
+                    'documentCategories', 'scenarioList', 'activeScenarioId',
+                    'activeScenario', 'scenarioSelectionRequired',
+                    'scenarioSelectionMessage', 'requestedAiVersionId',
+                ];
+                foreach ($liveMetadataKeys as $key) {
+                    if (array_key_exists($key, $data)) {
+                        $savedResult[$key] = $data[$key];
+                    }
+                }
+                $data = $savedResult;
+
+                // Evaluasi SBU dan tenaga ahli selalu memakai data ekstraksi
+                // dan profil perusahaan terkini. Jangan biarkan snapshot lama
+                // yang berisi readinessEvaluation kosong menutupi evaluasi live.
+                $data['readinessEvaluation'] = $readinessEvaluation;
+                $data['companyExperts'] = $companyExperts;
+
+                $analysisGenerated = true;
+                $analysisStale = !hash_equals(
+                    (string) ($generationRow['input_fingerprint'] ?? ''),
+                    $generationFingerprint
+                );
+                $analysisGeneratedAt = $generationRow['generated_at'] ?? null;
+            }
+        }
+
+        // Snapshot lama yang belum memiliki field skor bersama dihitung
+        // dengan kalkulator yang sama tanpa mengubah snapshot tersimpan.
+        if (!is_array($data['measuredFulfillment'] ?? null)) {
+            $data['measuredFulfillment'] = $sharedMeasuredScoreService->calculate(
+                $data,
+                $analysisGeneratedAt,
+                (string) ($data['activeScenarioId'] ?? $requestedScenarioId)
+            );
+        }
+
+        $data['analysisGenerated'] = $analysisGenerated;
+        $data['analysisStale'] = $analysisStale;
+        $data['analysisGeneratedAt'] = $analysisGeneratedAt;
+        $data['generationTableReady'] = $generationTableReady;
+
+        return view('tender_analysis/index', $data);
+    }
+
+
+
+
+
+    /**
+     * Fallback halaman berbasis snapshot lama. Dipertahankan untuk kompatibilitas
+     * internal; alur index normal kini menjalankan evaluasi kesiapan secara live.
+     */
+    private function renderSavedOrIdlePage()
+    {
+        $packageId = (int) $this->request->getGet('package_id');
+        $requestedDocumentId = (int) $this->request->getGet('document_id');
+        $requestedPage = max(1, (int) $this->request->getGet('document_page'));
+        $requestedScenarioId = strtolower(trim((string) $this->request->getGet('skenario')));
+        $requestedAiVersionId = (int) $this->request->getGet('ai_version_id');
+
+        $perPage = 10;
+        $procurementModel = new ProcurementModel();
+        $documentModel = new TenderAnalysisDocumentModel();
+        if ($packageId <= 0) {
+            return view('tender_analysis/no_package', [
+                'title' => 'Bedah Tender',
+                'currentPage' => 'tender-analysis',
+            ]);
+        }
+
+        $package = $procurementModel->getPackageById($packageId);
+
+        if (!$package) {
+            return redirect()->to(site_url('tender-analysis'))
+                ->with('error', 'Paket tender tidak ditemukan.');
+        }
+
+        $contextPackageId = $packageId > 0 ? $packageId : null;
+        $latestDocument = $documentModel->getLatestByPackageContext($contextPackageId);
+        $document = null;
+
+        if ($requestedDocumentId > 0) {
+            $document = $documentModel->getDocumentById($requestedDocumentId);
+            if (!$document || (int) ($document['package_id'] ?? 0) !== $packageId) {
+                return redirect()->to($this->tenderRedirectUrl($packageId))
+                    ->with('error', 'Dokumen tender tidak ditemukan dalam konteks paket ini.');
+            }
+        } else {
+            $document = $latestDocument;
+        }
+
+        $totalPreviousDocuments = $documentModel->countPreviousByPackageContext($contextPackageId);
+        $totalPages = max(1, (int) ceil($totalPreviousDocuments / $perPage));
+        $currentPage = min($requestedPage, $totalPages);
+        $olderDocuments = $documentModel->getPreviousByPackageContext(
+            $contextPackageId,
+            $perPage,
+            ($currentPage - 1) * $perPage
+        );
+        $documents = $latestDocument ? array_merge([$latestDocument], $olderDocuments) : $olderDocuments;
+
+        $tenderInformation = [];
+        if (!empty($document['extracted_data'])) {
+            $decoded = json_decode((string) $document['extracted_data'], true);
+            if (is_array($decoded)) {
+                $tenderInformation = $decoded;
+            }
+        }
+
+        $documentsForMerge = $packageId > 0
+            ? $documentModel->getByPackageContext($packageId)
+            : (!empty($document) ? [$document] : []);
+        $mergedAnalysis = null;
+        if (!empty($documentsForMerge)) {
+            $mergedAnalysis = (new TenderAnalysisMergeService())->merge(
+                $documentsForMerge,
+                $requestedScenarioId !== '' ? $requestedScenarioId : null
+            );
+        }
+
+        $scenarioList = is_array($mergedAnalysis['daftar_skenario'] ?? null)
+            ? $mergedAnalysis['daftar_skenario'] : [];
+        $activeScenarioId = (string) ($mergedAnalysis['skenario_aktif_id'] ?? '');
+        $activeScenario = is_array($mergedAnalysis['skenario_aktif'] ?? null)
+            ? $mergedAnalysis['skenario_aktif'] : [];
+        $scenarioSelectionRequired = count($scenarioList) > 1 && $requestedScenarioId === '';
+        $scenarioSelectionMessage = $scenarioSelectionRequired
+            ? 'Tender ini memiliki beberapa skenario kualifikasi. Silakan pilih skenario terlebih dahulu sebelum Generate.'
+            : '';
+
+        if ($scenarioSelectionRequired) {
+            $activeScenarioId = '';
+            $activeScenario = [];
+        }
+
+        $userId = (int) session()->get('user_id');
+        $currentCompany = $userId > 0 ? (new CompanyModel())->findByUserId($userId) : null;
+        $companyId = (int) ($currentCompany['id'] ?? 0);
+        $companyNib = trim((string) ($currentCompany['nib'] ?? ''));
+
+        $aiSuggestions = [];
+        $aiSuggestionVersion = null;
+        $aiSuggestionHistory = [];
+        $aiSuggestionIsSaved = false;
+        $aiSuggestionSourceDocuments = [];
+        if (!$scenarioSelectionRequired && !empty($document['id'])) {
+            $aiModel = new TenderAiSuggestionVersionModel();
+            if ($requestedAiVersionId > 0) {
+                $aiSuggestionVersion = $aiModel->getVersionByContext(
+                    $requestedAiVersionId,
+                    $packageId,
+                    (int) $document['id'],
+                    $activeScenarioId
+                );
+            }
+            if (!$aiSuggestionVersion) {
+                $aiSuggestionVersion = $aiModel->getLatestForContext(
+                    $packageId,
+                    (int) $document['id'],
+                    $activeScenarioId
+                );
+            }
+            $aiSuggestionHistory = $aiModel->getHistoryForContext(
+                $packageId,
+                (int) $document['id'],
+                20,
+                $activeScenarioId
+            );
+            if (!empty($aiSuggestionVersion['suggestion_data'])) {
+                $decodedSuggestions = json_decode((string) $aiSuggestionVersion['suggestion_data'], true);
+                if (is_array($decodedSuggestions)) {
+                    $aiSuggestions = $decodedSuggestions;
+                    $aiSuggestionIsSaved = true;
+                }
+            }
+        }
+
+        $generationDb = \Config\Database::connect();
+        $generationTableReady = $generationDb->tableExists('tender_analysis_generations');
+        $generationScenarioId = trim($activeScenarioId) !== '' ? $activeScenarioId : $requestedScenarioId;
+        $fingerprint = $this->tenderAnalysisInputFingerprint($packageId, $companyId);
+        $generationRow = null;
+
+        if ($generationTableReady && !$scenarioSelectionRequired) {
+            $generationRow = $generationDb->table('tender_analysis_generations')
+                ->where('package_id', $packageId)
+                ->where('company_id', $companyId)
+                ->where('scenario_id', $generationScenarioId)
+                ->get()->getRowArray();
+        }
+
+        $data = [
+            'title' => 'Bedah Tender',
+            'currentPage' => 'tender-analysis',
+            'package' => $package,
+            'packageId' => $packageId,
+            'documents' => $documents,
+            'document' => $document,
+            'documentId' => (int) ($document['id'] ?? 0),
+            'latestDocument' => $latestDocument,
+            'olderDocuments' => $olderDocuments,
+            'documentCurrentPage' => $currentPage,
+            'documentPerPage' => $perPage,
+            'documentTotalPages' => $totalPages,
+            'documentTotalPrevious' => $totalPreviousDocuments,
+            'documentCategories' => $this->allowedDocumentCategories(),
+            'tenderInformation' => $tenderInformation,
+            'mergedAnalysis' => $mergedAnalysis,
+            'scenarioList' => $scenarioList,
+            'activeScenarioId' => $activeScenarioId,
+            'activeScenario' => $activeScenario,
+            'scenarioSelectionRequired' => $scenarioSelectionRequired,
+            'scenarioSelectionMessage' => $scenarioSelectionMessage,
+            'equipmentRequirements' => [],
+            'equipmentVisualSummary' => ['Aktif' => 0, 'Dicoret' => 0, 'Perlu Verifikasi Visual' => 0],
+            'equipmentRecommendations' => [],
+            'personnelRecommendations' => [],
+            'readinessEvaluation' => null,
+            'companyExperts' => [],
+            'adminChecklistVerifications' => [],
+            'adminChecklistVerificationLogs' => [],
+            'adminChecklistItems' => $this->adminChecklistItems(),
+            'companyNib' => $companyNib,
+            'companyProfile' => $currentCompany,
+            'companyAdministrationDocuments' => [],
+            'aiSuggestions' => $aiSuggestions,
+            'aiSuggestionVersion' => $aiSuggestionVersion,
+            'aiSuggestionHistory' => $aiSuggestionHistory,
+            'aiSuggestionIsSaved' => $aiSuggestionIsSaved,
+            'aiSuggestionSourceDocuments' => $aiSuggestionSourceDocuments,
+            'requestedAiVersionId' => $requestedAiVersionId,
+            'analysisGenerated' => false,
+            'analysisStale' => false,
+            'analysisGeneratedAt' => null,
+            'generationTableReady' => $generationTableReady,
+        ];
+
+        if ($generationRow) {
+            $savedResult = json_decode((string) ($generationRow['result_data'] ?? ''), true);
+            if (is_array($savedResult)) {
+                $liveMetadata = [
+                    'package' => $package,
+                    'packageId' => $packageId,
+                    'documents' => $documents,
+                    'document' => $document,
+                    'documentId' => (int) ($document['id'] ?? 0),
+                    'latestDocument' => $latestDocument,
+                    'olderDocuments' => $olderDocuments,
+                    'documentCurrentPage' => $currentPage,
+                    'documentPerPage' => $perPage,
+                    'documentTotalPages' => $totalPages,
+                    'documentTotalPrevious' => $totalPreviousDocuments,
+                    'documentCategories' => $this->allowedDocumentCategories(),
+                    'scenarioList' => $scenarioList,
+                    'activeScenarioId' => $activeScenarioId,
+                    'activeScenario' => $activeScenario,
+                    'scenarioSelectionRequired' => $scenarioSelectionRequired,
+                    'scenarioSelectionMessage' => $scenarioSelectionMessage,
+                    'requestedAiVersionId' => $requestedAiVersionId,
+                ];
+                $data = array_merge($savedResult, $liveMetadata);
+                $data['analysisGenerated'] = true;
+                $data['analysisStale'] = !hash_equals(
+                    (string) ($generationRow['input_fingerprint'] ?? ''),
+                    $fingerprint
+                );
+                $data['analysisGeneratedAt'] = $generationRow['generated_at'] ?? null;
+                $data['generationTableReady'] = $generationTableReady;
+            }
+        }
+
+        return view('tender_analysis/index', $data);
+    }
+
+    /**
+     * Meminta proses Generate Bedah Tender melalui alur index yang sama,
+     * sehingga seluruh evaluator lama tetap menjadi satu sumber perhitungan.
+     */
+    public function generate()
+    {
+        if (strtoupper($this->request->getMethod()) !== 'POST') {
+            return redirect()->to(site_url('tender-analysis'));
+        }
+
+        $packageId = (int) $this->request->getPost('package_id');
+        $scenarioId = strtolower(trim((string) $this->request->getPost('skenario')));
+        $documentId = (int) $this->request->getPost('document_id');
+
+        $params = ['_generate' => 1];
+        if ($packageId > 0) {
+            $params['package_id'] = $packageId;
+        }
+        if ($documentId > 0) {
+            $params['document_id'] = $documentId;
+        }
+        if ($scenarioId !== '') {
+            $params['skenario'] = $scenarioId;
+        }
+
+        return redirect()->to(site_url('tender-analysis') . '?' . http_build_query($params));
+    }
+
+    /**
+     * Fingerprint seluruh data input yang memengaruhi hasil Bedah Tender.
+     * Perubahan profil perusahaan dan dokumen tender otomatis membuat hasil lama usang.
+     */
+    private function tenderAnalysisInputFingerprint(int $packageId, int $companyId): string
+    {
+        $db = \Config\Database::connect();
+        $payload = [
+            'package_id' => $packageId,
+            'company_id' => $companyId,
+            'documents' => [],
+            'company' => [],
+            'package_requirements' => [],
+        ];
+
+        if ($db->tableExists('tender_analysis_documents')) {
+            $payload['documents'] = $db->table('tender_analysis_documents')
+                ->where('package_id', $packageId > 0 ? $packageId : null)
+                ->orderBy('id', 'ASC')
+                ->get()->getResultArray();
+        }
+
+        if ($companyId > 0) {
+            $payload['company']['companies'] = $db->table('companies')
+                ->where('id', $companyId)->get()->getResultArray();
+
+            // Ikuti seluruh tabel Profil Perusahaan yang memiliki company_id,
+            // termasuk tabel profil baru yang mungkin ditambahkan kemudian.
+            foreach ($db->listTables() as $tableName) {
+                if (
+                    strpos($tableName, 'company_') !== 0 ||
+                    strpos($tableName, '_backup_') !== false ||
+                    !$db->tableExists($tableName)
+                ) {
+                    continue;
+                }
+
+                $fields = $db->getFieldNames($tableName);
+                if (in_array('company_id', $fields, true)) {
+                    $builder = $db->table($tableName)->where('company_id', $companyId);
+                    if (in_array('id', $fields, true)) {
+                        $builder->orderBy('id', 'ASC');
+                    }
+                    $payload['company'][$tableName] = $builder->get()->getResultArray();
+                } elseif (
+                    $tableName === 'company_expert_experiences' &&
+                    $db->tableExists('company_experts')
+                ) {
+                    $payload['company'][$tableName] = $db->table($tableName)
+                        ->join('company_experts', 'company_experts.id = company_expert_experiences.company_expert_id')
+                        ->where('company_experts.company_id', $companyId)
+                        ->orderBy('company_expert_experiences.id', 'ASC')
+                        ->get()->getResultArray();
+                }
+            }
+        }
+
+        if ($packageId > 0) {
+            foreach ([
+                'procurement_packages',
+                'procurement_package_sbus',
+                'procurement_package_experience_requirements',
+                'procurement_package_administration_requirements',
+                'procurement_package_additional_requirements',
+            ] as $tableName) {
+                if (!$db->tableExists($tableName)) {
+                    continue;
+                }
+                $fields = $db->getFieldNames($tableName);
+                $key = in_array('package_id', $fields, true)
+                    ? 'package_id'
+                    : (in_array('procurement_package_id', $fields, true)
+                        ? 'procurement_package_id'
+                        : (in_array('id', $fields, true) ? 'id' : null));
+                if ($key !== null) {
+                    $payload['package_requirements'][$tableName] = $db->table($tableName)
+                        ->where($key, $packageId)->get()->getResultArray();
+                }
+            }
+        }
+
+        $encoded = json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
+        return hash('sha256', $encoded === false ? serialize($payload) : $encoded);
+    }
+
+    public function generateAiSuggestions()
+    {
+        $rawDocumentId = $this->request->getPost('document_id');
+        $rawPackageId = $this->request->getPost('package_id');
+
+        $scenarioId = strtolower(trim(
+            (string) $this->request->getPost('skenario')
+        ));
+
+        $documentId = is_scalar($rawDocumentId)
+            ? (int) $rawDocumentId
+            : 0;
+
+        $packageId = is_scalar($rawPackageId)
+            ? (int) $rawPackageId
+            : 0;
+
+        $fail = function (string $message) use (
+            &$packageId,
+            &$documentId,
+            &$scenarioId
+        ) {
+            return redirect()->to(
+                $this->tenderRedirectUrl(
+                    $packageId,
+                    $documentId,
+                    $scenarioId
+                )
+            )->with('error', $message);
+        };
+
+        /*
+         * 1. Validasi ID dokumen.
+         */
+        if (
+            $documentId <= 0 ||
+            !is_scalar($rawDocumentId) ||
+            filter_var($rawDocumentId, FILTER_VALIDATE_INT) === false
+        ) {
+            return $fail(
+                'Dokumen pemicu generate Saran AI tidak valid.'
+            );
+        }
+
+        if (
+            !is_scalar($rawPackageId) ||
+            (
+                ($rawPackageId !== null && $rawPackageId !== '') &&
+                filter_var($rawPackageId, FILTER_VALIDATE_INT) === false
+            )
+        ) {
+            return $fail('ID paket tender tidak valid.');
+        }
+
+        try {
+            /*
+             * 2. Ambil dokumen pemicu.
+             */
+            $documentModel = new TenderAnalysisDocumentModel();
+
+            $document = $documentModel->getDocumentById($documentId);
+
+            if (!$document) {
+                return $fail('Dokumen tender tidak ditemukan.');
+            }
+
+            if (($document['extraction_status'] ?? '') !== 'success') {
+                return $fail(
+                    'Generate Saran AI gagal: ekstraksi dokumen belum berhasil.'
+                );
+            }
+
+            /*
+             * 3. Validasi konteks paket.
+             */
+            $documentPackageId = (int) (
+                $document['package_id'] ?? 0
+            );
+
+            if (
+                $packageId > 0 &&
+                $documentPackageId !== $packageId
+            ) {
+                return $fail(
+                    'Dokumen tidak sesuai dengan paket tender yang dipilih.'
+                );
+            }
+
+            if ($packageId <= 0 && $documentPackageId > 0) {
+                $packageId = $documentPackageId;
+            }
+
+            $package = null;
+
+            if ($packageId > 0) {
+                $package = (new ProcurementModel())->getPackageById(
+                    $packageId
+                );
+
+                if (!$package) {
+                    return $fail('Paket tender tidak ditemukan.');
+                }
+            }
+
+            /*
+             * 4. Baca hasil ekstraksi dokumen.
+             */
+            $tenderInformation = json_decode(
+                (string) ($document['extracted_data'] ?? ''),
+                true
+            );
+
+            if (!is_array($tenderInformation)) {
+                $tenderInformation = [];
+            }
+
+            /*
+             * 5. Ambil semua dokumen sumber.
+             */
+            $sourceDocuments = $packageId > 0
+                ? $documentModel->getByPackageContext($packageId)
+                : [$document];
+
+            if (empty($sourceDocuments)) {
+                $sourceDocuments = [$document];
+            }
+
+            /*
+             * Pastikan dokumen pemicu tetap menjadi salah satu sumber.
+             */
+            $triggerDocumentIncluded = false;
+
+            foreach ($sourceDocuments as $sourceDocument) {
+                if (
+                    is_array($sourceDocument) &&
+                    (int) ($sourceDocument['id'] ?? 0) === $documentId
+                ) {
+                    $triggerDocumentIncluded = true;
+                    break;
+                }
+            }
+
+            if (!$triggerDocumentIncluded) {
+                $sourceDocuments[] = $document;
+            }
+
+            /*
+             * 6. Gabungkan teks mentah seluruh dokumen.
+             */
+            $rawTenderText = (string) (
+                $document['extracted_text'] ?? ''
+            );
+
+            $rawSourceTexts = [];
+
+            foreach ($sourceDocuments as $sourceDocument) {
+                if (!is_array($sourceDocument)) {
+                    continue;
+                }
+
+                if (
+                    ($sourceDocument['extraction_status'] ?? '') !== 'success'
+                ) {
+                    continue;
+                }
+
+                $sourceText = trim(
+                    (string) ($sourceDocument['extracted_text'] ?? '')
+                );
+
+                if ($sourceText !== '') {
+                    $rawSourceTexts[] = $sourceText;
+                }
+            }
+
+            if (
+                empty($rawSourceTexts) &&
+                trim($rawTenderText) !== ''
+            ) {
+                $rawSourceTexts[] = $rawTenderText;
+            }
+
+            $tenderInformation['_raw_extracted_text'] = implode(
+                "\n\n",
+                $rawSourceTexts
+            );
+
+            /*
+             * 7. Peroleh daftar skenario.
+             *
+             * MergeService sekarang mengembalikan daftar skenario
+             * tanpa memilih skenario secara otomatis.
+             */
+            $mergeService = new TenderAnalysisMergeService();
+
+            $scenarioOverview = $mergeService->merge(
+                $sourceDocuments,
+                null
+            );
+
+            if (!is_array($scenarioOverview)) {
+                $scenarioOverview = [];
+            }
+
+            $scenarioList = is_array(
+                $scenarioOverview['daftar_skenario'] ?? null
+            )
+                ? $scenarioOverview['daftar_skenario']
+                : [];
+
+            /*
+             * 8. Validasi pemilihan skenario.
+             */
+            if (
+                count($scenarioList) > 1 &&
+                $scenarioId === ''
+            ) {
+                return $fail(
+                    'Generate Saran AI dibatalkan. Tender memiliki beberapa ' .
+                    'skenario kualifikasi. Silakan pilih skenario terlebih dahulu.'
+                );
+            }
+
+            /*
+             * Jika skenario dikirim, pastikan benar-benar tersedia.
+             */
+            if ($scenarioId !== '' && !empty($scenarioList)) {
+                $scenarioExists = false;
+
+                foreach ($scenarioList as $scenarioKey => $scenario) {
+                    if (is_array($scenario)) {
+                        $candidateIds = [
+                            $scenario['id'] ?? null,
+                            $scenario['scenario_id'] ?? null,
+                            $scenario['skenario_id'] ?? null,
+                            $scenario['kode'] ?? null,
+                            $scenario['value'] ?? null,
+                        ];
+
+                        foreach ($candidateIds as $candidateId) {
+                            if (
+                                $candidateId !== null &&
+                                strtolower(trim((string) $candidateId)) === $scenarioId
+                            ) {
+                                $scenarioExists = true;
+                                break 2;
+                            }
+                        }
+                    }
+
+                    if (
+                        strtolower(trim((string) $scenarioKey)) === $scenarioId
+                    ) {
+                        $scenarioExists = true;
+                        break;
+                    }
+                }
+
+                if (!$scenarioExists) {
+                    return $fail(
+                        'Skenario yang dipilih tidak ditemukan dalam hasil analisis tender. ' .
+                        'Silakan kembali ke Bedah Tender dan pilih skenario yang tersedia.'
+                    );
+                }
+            }
+
+            /*
+             * 9. Jalankan merge menggunakan skenario terpilih.
+             */
+            $mergedAnalysis = $mergeService->merge(
+                $sourceDocuments,
+                $scenarioId !== '' ? $scenarioId : null
+            );
+
+            if (!is_array($mergedAnalysis)) {
+                $mergedAnalysis = [];
+            }
+
+            /*
+             * Ambil ID skenario efektif dari hasil merge.
+             *
+             * Ini penting untuk skenario default:
+             * ketika hanya ada satu skenario dan form tidak mengirim
+             * ID, MergeService tetap menghasilkan ID "default".
+             */
+            $effectiveScenarioId = strtolower(trim(
+                (string) ($mergedAnalysis['skenario_aktif_id'] ?? '')
+            ));
+
+            if ($effectiveScenarioId === '') {
+                return $fail(
+                    'Generate Saran AI dibatalkan: skenario aktif tidak berhasil ditentukan.'
+                );
+            }
+
+            /*
+             * Pastikan merge benar-benar menghasilkan skenario yang diminta.
+             */
+            if (
+                $scenarioId !== '' &&
+                $effectiveScenarioId !== $scenarioId
+            ) {
+                return $fail(
+                    'Skenario yang diminta tidak berhasil diterapkan oleh ' .
+                    'mesin penggabungan dokumen. Hasil tidak disimpan.'
+                );
+            }
+
+            /*
+             * Gunakan ID efektif untuk penyimpanan dan redirect selanjutnya.
+             */
+            $scenarioId = $effectiveScenarioId;
+
+            /*
+             * 10. Generate rekomendasi dasar.
+             */
+            $suggestionService = new \App\Libraries\TenderAiSuggestionService();
+
+            $suggestions = $suggestionService->generate(
+                $tenderInformation,
+                is_array($package) ? $package : [],
+                $mergedAnalysis
+            );
+
+            if (!is_array($suggestions)) {
+                $suggestions = [];
+            }
+
+            /*
+             * 11. Saring relevansi rekomendasi.
+             */
+            $guard = new \App\Libraries\TenderAiSuggestionRelevanceGuard();
+
+            $suggestions = $guard->filter(
+                $suggestions,
+                $tenderInformation,
+                $mergedAnalysis
+            );
+
+            if (!is_array($suggestions)) {
+                $suggestions = [];
+            }
+
+            /*
+             * 12. Perkaya rekomendasi berdasarkan pemetaan regulasi.
+             */
+            $regulatoryEngine = new \App\Libraries\TenderAiSuggestionRegulatoryEngine();
+
+            $suggestions = $regulatoryEngine->enrich(
+                $suggestions,
+                $tenderInformation,
+                $mergedAnalysis,
+                is_array($package) ? $package : []
+            );
+
+            if (!is_array($suggestions)) {
+                $suggestions = [];
+            }
+
+            /*
+             * 13. Validasi hasil rekomendasi.
+             */
+            if (
+                empty($suggestions) ||
+                (
+                    !isset($suggestions['package_name']) &&
+                    !isset($suggestions['scope_detected'])
+                )
+            ) {
+                return $fail(
+                    'Generate Saran AI gagal: informasi pekerjaan belum cukup ' .
+                    'untuk menghasilkan saran.'
+                );
+            }
+
+            /*
+             * 14. Siapkan daftar dokumen sumber yang berhasil diekstrak.
+             */
+            $sourceIds = [];
+
+            foreach ($sourceDocuments as $sourceDocument) {
+                if (!is_array($sourceDocument)) {
+                    continue;
+                }
+
+                if (
+                    ($sourceDocument['extraction_status'] ?? '') !== 'success'
+                ) {
+                    continue;
+                }
+
+                $sourceId = (int) ($sourceDocument['id'] ?? 0);
+
+                if ($sourceId > 0) {
+                    $sourceIds[] = $sourceId;
+                }
+            }
+
+            if (empty($sourceIds)) {
+                $sourceIds = [$documentId];
+            }
+
+            $sourceIds = array_values(array_unique($sourceIds));
+
+            /*
+             * 15. Simpan hasil sebagai versi baru.
+             */
+            $model = new TenderAiSuggestionVersionModel();
+
+            $suggestionJson = json_encode(
+                $suggestions,
+                JSON_UNESCAPED_UNICODE |
+                JSON_UNESCAPED_SLASHES |
+                JSON_INVALID_UTF8_SUBSTITUTE
+            );
+
+            if ($suggestionJson === false) {
+                return $fail(
+                    'Generate Saran AI gagal: hasil rekomendasi tidak dapat dikonversi.'
+                );
+            }
+
+            $sourceDocumentJson = json_encode(
+                $sourceIds,
+                JSON_UNESCAPED_UNICODE |
+                JSON_UNESCAPED_SLASHES
+            );
+
+            if ($sourceDocumentJson === false) {
+                return $fail(
+                    'Generate Saran AI gagal: daftar dokumen sumber tidak valid.'
+                );
+            }
+
+            $saved = $model->createManualVersion([
+                'package_id' => $packageId > 0
+                    ? $packageId
+                    : null,
+
+                'trigger_document_id' => $documentId,
+
+                /*
+                 * Simpan ID skenario efektif, bukan nilai POST mentah.
+                 */
+                'scenario_id' => $effectiveScenarioId,
+
+                'package_name' => (string) (
+                    $suggestions['package_name'] ??
+                    $package['package_name'] ??
+                    $package['nama_paket'] ??
+                    ''
+                ),
+
+                'suggestion_data' => $suggestionJson,
+
+                'source_document_ids' => $sourceDocumentJson,
+
+                'generated_by' => (int) session()->get('user_id') ?: null,
+            ]);
+
+            if (!$saved) {
+                return $fail(
+                    'Generate Saran AI gagal: hasil tidak berhasil disimpan ke database.'
+                );
+            }
+
+            /*
+             * 16. Berhasil.
+             */
+            return redirect()->to(
+                $this->tenderRedirectUrl(
+                    $packageId,
+                    $documentId,
+                    $effectiveScenarioId
+                )
+            )->with(
+                'success',
+                'Saran AI berhasil di-generate dan disimpan ke database sebagai Versi #' .
+                (int) ($saved['version_no'] ?? 1) . '.'
+            );
+
+        } catch (\Throwable $e) {
+            log_message(
+                'error',
+                'Generate Saran AI gagal: ' . $e->getMessage()
+            );
+
+            log_message(
+                'error',
+                'Generate Saran AI trace: ' . $e->getTraceAsString()
+            );
+
+            return $fail(
+                'Generate Saran AI gagal. Periksa log aplikasi untuk detail kesalahan.'
+            );
+        }
+    }
+
+
+
+
+
+    public function saveVisualVerification()
+    {
+        $rawDocumentId = $this->request->getPost('document_id');
+        $rawPackageId = $this->request->getPost('package_id');
+        $scenarioId = trim((string) $this->request->getPost('skenario'));
+        $rawCategory = $this->request->getPost('category');
+        $rawRequirementIndex = $this->request->getPost('requirement_index');
+        $rawStatusVisual = $this->request->getPost('status_visual');
+        $rawVisualNote = $this->request->getPost('catatan_visual');
+
+        $documentId = is_scalar($rawDocumentId)
+            ? (int) $rawDocumentId
+            : 0;
+
+        $packageId = is_scalar($rawPackageId)
+            ? (int) $rawPackageId
+            : 0;
+
+        $category = is_string($rawCategory)
+            ? trim($rawCategory)
+            : '';
+
+        $statusVisual = is_string($rawStatusVisual)
+            ? trim($rawStatusVisual)
+            : '';
+
+        $visualNote = is_string($rawVisualNote)
+            ? trim($rawVisualNote)
+            : '';
+
+        $redirectUrl = $this->tenderRedirectUrl(
+            $packageId,
+            $documentId,
+            $scenarioId
+        );
+
+        $respond = function (
+            bool $success,
+            string $message,
+            int $httpCode = 200
+        ) use ($redirectUrl) {
+            if ($this->request->isAJAX()) {
+                return $this->response
+                    ->setStatusCode($httpCode)
+                    ->setJSON([
+                        'success' => $success,
+                        'message' => $message,
+                        'csrfHash' => csrf_hash(),
+                    ]);
+            }
+
+            if ($success) {
+                return redirect()->to($redirectUrl)
+                    ->with('success', $message);
+            }
+
+            return redirect()->to($redirectUrl)
+                ->with('error', $message);
+        };
+
+        /* Validasi identitas dokumen */
+        if (
+            $documentId <= 0 ||
+            !is_scalar($rawDocumentId) ||
+            filter_var($rawDocumentId, FILTER_VALIDATE_INT) === false
+        ) {
+            return $respond(
+                false,
+                'Identitas dokumen tidak valid.',
+                422
+            );
+        }
+
+        /* Validasi konteks paket */
+        if (
+            !is_scalar($rawPackageId) ||
+            filter_var($rawPackageId, FILTER_VALIDATE_INT) === false ||
+            $packageId < 0
+        ) {
+            return $respond(
+                false,
+                'Konteks paket tidak valid.',
+                422
+            );
+        }
+
+        /* Kategori yang boleh diverifikasi secara visual */
+        $allowedCategories = [
+            'persyaratan_administrasi',
+            'persyaratan_kualifikasi',
+            'persyaratan_tenaga_ahli',
+            'persyaratan_peralatan',
+            'persyaratan_sbu',
+            'persyaratan_pengalaman',
+        ];
+
+        if (!in_array($category, $allowedCategories, true)) {
+            return $respond(
+                false,
+                'Kategori persyaratan tidak valid.',
+                422
+            );
+        }
+
+        /* Validasi indeks persyaratan */
+        if (
+            !is_scalar($rawRequirementIndex) ||
+            filter_var($rawRequirementIndex, FILTER_VALIDATE_INT) === false ||
+            (int) $rawRequirementIndex < 0
+        ) {
+            return $respond(
+                false,
+                'Identitas item tidak valid.',
+                422
+            );
+        }
+
+        $requirementIndex = (int) $rawRequirementIndex;
+
+        /* Validasi status visual */
+        $allowedStatuses = [
+            'Perlu Verifikasi Visual',
+            'Aktif',
+            'Dicoret',
+        ];
+
+        if (!in_array($statusVisual, $allowedStatuses, true)) {
+            return $respond(
+                false,
+                'Status visual tidak valid.',
+                422
+            );
+        }
+
+        if (mb_strlen($visualNote, 'UTF-8') > 2000) {
+            return $respond(
+                false,
+                'Catatan visual maksimal 2.000 karakter.',
+                422
+            );
+        }
+
+        /* Ambil dokumen sumber */
+        $documentModel = new TenderAnalysisDocumentModel();
+
+        $document = $documentModel->getDocumentById($documentId);
+
+        if (!$document) {
+            return $respond(
+                false,
+                'Dokumen tender tidak ditemukan.',
+                404
+            );
+        }
+
+        $documentPackageId = (int) ($document['package_id'] ?? 0);
+
+        if ($documentPackageId !== $packageId) {
+            return $respond(
+                false,
+                'Dokumen tidak sesuai dengan konteks analisis.',
+                422
+            );
+        }
+
+        if (($document['extraction_status'] ?? '') !== 'success') {
+            return $respond(
+                false,
+                'Dokumen belum berhasil diekstrak.',
+                422
+            );
+        }
+
+        /* Decode hasil ekstraksi */
+        $extractedData = json_decode(
+            $document['extracted_data'] ?? '',
+            true
+        );
+
+        if (!is_array($extractedData)) {
+            return $respond(
+                false,
+                'Data hasil ekstraksi tidak valid.',
+                422
+            );
+        }
+
+        /* Pastikan kategori dan item sumber tersedia */
+        if (
+            !isset($extractedData[$category]) ||
+            !is_array($extractedData[$category]) ||
+            !array_key_exists(
+                $requirementIndex,
+                $extractedData[$category]
+            ) ||
+            !is_array($extractedData[$category][$requirementIndex])
+        ) {
+            return $respond(
+                false,
+                'Item yang akan diverifikasi tidak ditemukan.',
+                404
+            );
+        }
+
+        /* Perbarui hanya item pada dokumen sumber terpilih */
+        $extractedData[$category][$requirementIndex]['status_visual'] =
+            $statusVisual;
+
+        $extractedData[$category][$requirementIndex]['catatan_visual'] =
+            $visualNote !== '' ? $visualNote : null;
+
+        /* Encode kembali seluruh data tanpa menghilangkan field lain */
+        $jsonData = json_encode(
+            $extractedData,
+            JSON_UNESCAPED_UNICODE |
+            JSON_UNESCAPED_SLASHES |
+            JSON_INVALID_UTF8_SUBSTITUTE
+        );
+
+        if ($jsonData === false) {
+            return $respond(
+                false,
+                'Gagal memproses data verifikasi.',
+                500
+            );
+        }
+
+        /* Simpan hasil verifikasi */
+        $updated = $documentModel->updateExtraction(
+            $documentId,
+            [
+                'extracted_data' => $jsonData,
+            ]
+        );
+
+        if (!$updated) {
+            return $respond(
+                false,
+                'Verifikasi visual gagal disimpan.',
+                500
+            );
+        }
+
+        /* Baca ulang untuk memastikan status benar-benar tersimpan */
+        $savedDocument = $documentModel->getDocumentById($documentId);
+
+        $savedData = json_decode(
+            $savedDocument['extracted_data'] ?? '',
+            true
+        );
+
+        $savedStatus = $savedData[$category][$requirementIndex]['status_visual']
+            ?? null;
+
+        if ($savedStatus !== $statusVisual) {
+            return $respond(
+                false,
+                'Data verifikasi belum berhasil tersimpan dengan benar.',
+                500
+            );
+        }
+
+        return $respond(
+            true,
+            'Verifikasi visual berhasil disimpan.'
+        );
+    }
+
+
+    /**
+     * Simpan verifikasi satu item checklist administrasi internal perusahaan.
+     * Setiap item memiliki baris tersendiri dan tidak mengubah hasil ekstraksi tender.
+     */
+    public function saveAdminChecklistVerification()
+    {
+        $packageId = (int) $this->request->getPost('package_id');
+        $documentId = (int) $this->request->getPost('document_id');
+        $itemKey = trim((string) $this->request->getPost('item_key'));
+        $status = trim((string) $this->request->getPost('status'));
+        $notes = trim((string) $this->request->getPost('notes'));
+        $scenarioId = trim((string) $this->request->getPost('skenario'));
+
+        $redirectUrl = $this->tenderRedirectUrl($packageId, $documentId, $scenarioId);
+        $respond = function (bool $success, string $message, int $code = 200) use ($redirectUrl) {
+            if ($this->request->isAJAX()) {
+                return $this->response->setStatusCode($code)->setJSON([
+                    'success' => $success,
+                    'message' => $message,
+                    'csrfHash' => csrf_hash(),
+                ]);
+            }
+
+            return redirect()->to($redirectUrl)->with($success ? 'success' : 'error', $message);
+        };
+
+        $checklistItems = $this->adminChecklistItems();
+        if ($packageId <= 0 || !isset($checklistItems[$itemKey])) {
+            return $respond(false, 'Konteks paket atau item checklist tidak valid.', 422);
+        }
+
+        $allowedStatuses = ['Perlu Verifikasi', 'Terverifikasi', 'Perlu Perbaikan'];
+        if (!in_array($status, $allowedStatuses, true)) {
+            return $respond(false, 'Status verifikasi administrasi tidak valid.', 422);
+        }
+
+        if (mb_strlen($notes, 'UTF-8') > 2000) {
+            return $respond(false, 'Catatan verifikasi maksimal 2.000 karakter.', 422);
+        }
+
+        $userId = (int) session()->get('user_id');
+        if ($userId <= 0) {
+            return $respond(false, 'Sesi pengguna tidak ditemukan. Silakan login kembali.', 401);
+        }
+
+        $company = (new CompanyModel())->findByUserId($userId);
+        if (empty($company['id'])) {
+            return $respond(false, 'Profil badan usaha tidak ditemukan.', 404);
+        }
+
+        $package = (new ProcurementModel())->getPackageById($packageId);
+        if (!$package) {
+            return $respond(false, 'Paket tender tidak ditemukan.', 404);
+        }
+
+        $db = \Config\Database::connect();
+        if (!$db->tableExists('company_admin_checklist_verifications')) {
+            return $respond(false, 'Tabel verifikasi checklist belum tersedia. Periksa instalasi tabel company_admin_checklist_verifications.', 500);
+        }
+
+        if (!$db->tableExists('company_admin_checklist_verification_logs')) {
+            return $respond(false, 'Tabel riwayat verifikasi checklist belum tersedia. Jalankan SQL migrasi riwayat checklist administrasi.', 500);
+        }
+
+        $companyId = (int) $company['id'];
+        $item = $checklistItems[$itemKey];
+        $referenceValue = null;
+
+        if ($itemKey === 'nib') {
+            $referenceValue = trim((string) ($company['nib'] ?? ''));
+        } elseif ($itemKey === 'npwp') {
+            $referenceValue = trim((string) ($company['npwp'] ?? ''));
+        }
+
+        $now = date('Y-m-d H:i:s');
+        $verified = $status === 'Terverifikasi';
+
+        $existing = $db->table('company_admin_checklist_verifications')
+            ->where('company_id', $companyId)
+            ->where('package_id', $packageId)
+            ->where('item_key', $itemKey)
+            ->get()->getRowArray();
+
+        $payload = [
+            'company_id' => $companyId,
+            'package_id' => $packageId,
+            'item_key' => $itemKey,
+            'item_name' => $item['nama'],
+            'reference_value' => $referenceValue !== '' ? $referenceValue : null,
+            'status' => $status,
+            'notes' => $notes !== '' ? $notes : null,
+            'verified_by' => $verified ? $userId : null,
+            'verified_at' => $verified ? $now : null,
+            'updated_at' => $now,
+        ];
+
+        $db->transBegin();
+
+        if ($existing) {
+            $verificationId = (int) $existing['id'];
+            $saved = $db->table('company_admin_checklist_verifications')
+                ->where('id', $verificationId)->update($payload);
+        } else {
+            $payload['created_at'] = $now;
+            $saved = $db->table('company_admin_checklist_verifications')->insert($payload);
+            $verificationId = (int) $db->insertID();
+        }
+
+        if (!$saved || $verificationId <= 0) {
+            $db->transRollback();
+            return $respond(false, 'Gagal menyimpan verifikasi checklist administrasi.', 500);
+        }
+
+        $historySaved = $db->table('company_admin_checklist_verification_logs')->insert([
+            'verification_id' => $verificationId,
+            'company_id' => $companyId,
+            'package_id' => $packageId,
+            'item_key' => $itemKey,
+            'item_name' => $item['nama'],
+            'previous_status' => $existing['status'] ?? null,
+            'new_status' => $status,
+            'previous_notes' => $existing['notes'] ?? null,
+            'new_notes' => $notes !== '' ? $notes : null,
+            'changed_by' => $userId,
+            'changed_at' => $now,
+        ]);
+
+        if (!$historySaved || !$db->transStatus()) {
+            $db->transRollback();
+            return $respond(false, 'Verifikasi tidak disimpan karena pencatatan riwayat gagal.', 500);
+        }
+
+        $db->transCommit();
+
+        $successMessage = 'Verifikasi ' . $item['nama'] . ' berhasil disimpan. Riwayat pemeriksaan juga tercatat.';
+        if ($this->request->isAJAX()) {
+            return $this->response->setJSON([
+                'success' => true,
+                'message' => $successMessage,
+                'itemKey' => $itemKey,
+                'status' => $status,
+                'notes' => $notes,
+                'previousStatus' => $existing['status'] ?? null,
+                'changedAt' => date('d-m-Y H:i', strtotime($now)),
+                'verifiedAt' => $verified ? date('d-m-Y H:i', strtotime($now)) : null,
+                'csrfHash' => csrf_hash(),
+            ]);
+        }
+
+        return $respond(true, $successMessage);
+    }
+
+    public function upload()
+    {
+        $packageId = (int) $this->request->getPost('package_id');
+        $scenarioId = trim((string) $this->request->getPost('skenario'));
+
+        $redirectUrl = $this->tenderRedirectUrl(
+            $packageId,
+            0,
+            $scenarioId
+        );
+
+        // Validasi paket tender.
+        if ($packageId > 0) {
+            $procurementModel = new ProcurementModel();
+
+            $package = $procurementModel->getPackageById($packageId);
+
+            if (!$package) {
+                return redirect()->to($redirectUrl)
+                    ->with('error', 'Paket tender tidak ditemukan atau tidak valid.');
+            }
+        }
+
+        $uploadedBy = (int) session()->get('user_id');
+
+        if ($uploadedBy <= 0) {
+            return redirect()->to($redirectUrl)
+                ->with('error', 'Identitas pengguna tidak ditemukan. Silakan login kembali.');
+        }
+
+        /*
+         * Ambil file dari input multi-upload.
+         * Tetap mendukung nama input lama.
+         */
+        $files = $this->request->getFileMultiple('tender_documents');
+
+        if (empty($files)) {
+            $singleFile = $this->request->getFile('tender_document');
+
+            if ($singleFile) {
+                $files = [$singleFile];
+            }
+        }
+
+        if (empty($files)) {
+            return redirect()->to($redirectUrl)
+                ->with('error', 'Silakan pilih dokumen PDF terlebih dahulu.');
+        }
+
+        $categories = $this->request->getPost('document_categories');
+
+        // Kompatibilitas untuk form dengan satu kategori.
+        if (!is_array($categories)) {
+            $singleCategory = $this->request->getPost('document_category');
+            $categories = [$singleCategory ?: 'other'];
+        }
+
+        $uploadPath = WRITEPATH . 'uploads/tender_analysis';
+
+        if (
+            !is_dir($uploadPath) &&
+            !mkdir($uploadPath, 0750, true) &&
+            !is_dir($uploadPath)
+        ) {
+            return redirect()->to($redirectUrl)
+                ->with('error', 'Direktori penyimpanan dokumen gagal dibuat.');
+        }
+
+        $documentModel = new TenderAnalysisDocumentModel();
+
+        $successCount = 0;
+        $errors = [];
+        $lastDocumentId = 0;
+
+        foreach ($files as $index => $file) {
+            if (!$file || $file->getError() === UPLOAD_ERR_NO_FILE) {
+                continue;
+            }
+
+            // Kategori awal sementara; kategori final ditentukan dari isi PDF.
+            $category = 'other';
+
+            if (!$file->isValid()) {
+                $errors[] = 'Upload ' . ($index + 1) .
+                    ' gagal: ' . $file->getErrorString();
+                continue;
+            }
+
+            $maxSize = 20 * 1024 * 1024;
+
+            if ($file->getSize() > $maxSize) {
+                $errors[] = $file->getClientName() .
+                    ': ukuran dokumen melebihi 20 MB.';
+                continue;
+            }
+
+            $extension = strtolower($file->getClientExtension());
+            $mimeType = $file->getMimeType();
+
+            if (
+                $extension !== 'pdf' ||
+                !in_array(
+                    $mimeType,
+                    ['application/pdf', 'application/x-pdf'],
+                    true
+                )
+            ) {
+                $errors[] = $file->getClientName() .
+                    ': hanya dokumen PDF yang diperbolehkan.';
+                continue;
+            }
+
+            // Periksa signature PDF.
+            $handle = fopen($file->getTempName(), 'rb');
+            $signature = $handle ? fread($handle, 5) : false;
+
+            if ($handle) {
+                fclose($handle);
+            }
+
+            if ($signature !== '%PDF-') {
+                $errors[] = $file->getClientName() .
+                    ': isi file bukan PDF yang valid.';
+                continue;
+            }
+
+            $originalName = $file->getClientName();
+            $fileSize = $file->getSize();
+            $storedName = $file->getRandomName();
+
+            try {
+                $file->move($uploadPath, $storedName);
+            } catch (\Throwable $e) {
+                $errors[] = $originalName .
+                    ': gagal menyimpan file ke server.';
+                continue;
+            }
+
+            // Tentukan versi dokumen berdasarkan kategori.
+            $latestVersion = 0;
+
+            if ($packageId > 0) {
+                $latestVersion = $documentModel->getLatestVersion(
+                    $packageId,
+                    $category
+                );
+            }
+
+            $documentVersion = $latestVersion + 1;
+
+            $saved = $documentModel->insert([
+                'package_id'        => $packageId > 0 ? $packageId : null,
+                'original_name'     => $originalName,
+                'document_category' => $category,
+                'document_version'  => $documentVersion,
+                'stored_name'       => $storedName,
+                'file_path'         => 'uploads/tender_analysis/' . $storedName,
+                'mime_type'         => $mimeType,
+                'file_size'         => $fileSize,
+                'uploaded_by'       => $uploadedBy,
+                'extraction_status' => 'pending',
+                'analysis_status'   => 'pending',
+            ]);
+
+            if (!$saved) {
+                $savedFile = $uploadPath . DIRECTORY_SEPARATOR . $storedName;
+
+                if (is_file($savedFile)) {
+                    unlink($savedFile);
+                }
+                $errors[] = $originalName .
+                    ': metadata gagal disimpan.';
+                continue;
+            }
+
+            $documentId = (int) $documentModel->getInsertID();
+            $lastDocumentId = $documentId;
+
+            if ($documentId <= 0) {
+                $errors[] = $originalName .
+                    ': ID dokumen gagal diperoleh.';
+                continue;
+            }
+
+            try {
+                $documentModel->update(
+                    $documentId,
+                    [
+                        'extraction_status' => 'processing',
+                        'analysis_status'   => 'processing',
+                    ]
+                );
+
+                // 1. Ekstraksi teks PDF.
+                $extractionService = new TenderPdfExtractionService();
+
+                $result = $extractionService->extract(
+                    $uploadPath . DIRECTORY_SEPARATOR . $storedName
+                );
+
+                // 2. Kenali jenis dokumen berdasarkan isi, bukan pilihan manual pengguna.
+                $category = $this->detectDocumentCategory(
+                    (string) ($result['extracted_text'] ?? ''),
+                    $originalName
+                );
+                $latestVersion = $packageId > 0
+                    ? $documentModel->getLatestVersion($packageId, $category)
+                    : 0;
+                $documentVersion = $latestVersion + 1;
+                $documentModel->update($documentId, [
+                    'document_category' => $category,
+                    'document_version' => $documentVersion,
+                ]);
+
+                // 3. Identifikasi informasi umum tender.
+                $informationExtractor = new TenderInformationExtractor();
+
+                $tenderInformation = $informationExtractor->extractFromPages(
+                    $result['extracted_pages'] ?? []
+                );
+
+                // 4. Identifikasi persyaratan.
+                $requirementExtractor = new TenderRequirementExtractor();
+
+                $tenderRequirements = $requirementExtractor->extract(
+                    $result['extracted_pages'],
+                    $originalName,
+                    $category
+                );
+
+                // 5. Ringkasan administrasi.
+                $summaryService = new TenderRequirementSummaryService();
+
+                $tenderRequirements['persyaratan_administrasi'] =
+                    $summaryService->summarize(
+                        is_array(
+                            $tenderRequirements['persyaratan_administrasi'] ?? null
+                        )
+                            ? $tenderRequirements['persyaratan_administrasi']
+                            : []
+                    );
+
+                // 6. Ringkasan kualifikasi.
+                $tenderRequirements['persyaratan_kualifikasi'] =
+                    $summaryService->summarize(
+                        is_array(
+                            $tenderRequirements['persyaratan_kualifikasi'] ?? null
+                        )
+                            ? $tenderRequirements['persyaratan_kualifikasi']
+                            : []
+                    );
+
+                // 7. Gabungkan hasil ekstraksi dokumen ini.
+                $extractedData = array_merge(
+                    $tenderInformation,
+                    $tenderRequirements
+                );
+                // Simpan transparansi mesin pembaca: engine yang dipakai,
+                // halaman yang di-OCR, dan halaman yang masih minim teks.
+                $extractedData['diagnostik_ekstraksi_pdf'] =
+                    $result['extraction_diagnostics'] ?? [];
+
+                // 8. Konversi hasil menjadi JSON.
+                $extractedDataJson = json_encode(
+                    $extractedData,
+                    JSON_UNESCAPED_UNICODE |
+                    JSON_UNESCAPED_SLASHES |
+                    JSON_INVALID_UTF8_SUBSTITUTE
+                );
+
+                if ($extractedDataJson === false) {
+                    throw new \RuntimeException(
+                        'Gagal mengubah hasil analisis menjadi JSON.'
+                    );
+                }
+
+                // 9. Simpan hasil ekstraksi.
+                $updated = $documentModel->updateExtraction(
+                    $documentId,
+                    [
+                        'extraction_status' => 'success',
+                        'page_count'        => $result['page_count'],
+                        'extracted_text'    => $result['extracted_text'],
+                        'extracted_data'    => $extractedDataJson,
+                        'extraction_error'  => null,
+                        'extracted_at'      => date('Y-m-d H:i:s'),
+                    ]
+                );
+
+                if (!$updated) {
+                    throw new \RuntimeException(
+                        'Hasil ekstraksi gagal disimpan ke database.'
+                    );
+                }
+
+                // 9. Tandai analisis selesai.
+                $documentModel->updateAnalysisStatus(
+                    $documentId,
+                    'completed'
+                );
+                $successCount++;
+            } catch (\Throwable $e) {
+                $documentModel->update(
+                    $documentId,
+                    [
+                        'extraction_status' => 'failed',
+                        'analysis_status'   => 'failed',
+                        'extraction_error'  => $e->getMessage(),
+                        'extracted_at'      => null,
+                        'analyzed_at'       => null,
+                    ]
+                );
+
+                $errors[] = $originalName .
+                    ': proses ekstraksi atau analisis gagal.';
+            }
+        }
+
+        if ($successCount > 0 && empty($errors)) {
+            $message = $successCount .
+                ' dokumen berhasil diunggah dan dianalisis.';
+
+            return redirect()->to(
+                $this->tenderRedirectUrl($packageId, $lastDocumentId, $scenarioId)
+            )->with('success', $message);
+        }
+
+        if ($successCount > 0) {
+            $message = $successCount .
+                ' dokumen berhasil dianalisis. Namun ada ' .
+                count($errors) . ' dokumen yang bermasalah: ' .
+                implode(' ', $errors);
+
+            return redirect()->to(
+                $this->tenderRedirectUrl($packageId, $lastDocumentId, $scenarioId)
+            )->with('warning', $message);
+        }
+
+        return redirect()->to($redirectUrl)
+            ->with(
+                'error',
+                !empty($errors)
+                    ? implode(' ', $errors)
+                    : 'Tidak ada dokumen yang berhasil diproses.'
+            );
+    }
+
+
+
+
+    private function preserveVisualVerification(
+        array $newRecords,
+        array $oldRecords,
+        string $type
+    ): array {
+        $oldMap = [];
+
+        $allowedStatuses = [
+            'Perlu Verifikasi Visual',
+            'Aktif',
+            'Dicoret',
+        ];
+
+        $normalize = static function ($value): string {
+            if (!is_scalar($value)) {
+                return '';
+            }
+
+            $value = mb_strtolower(
+                trim((string) $value),
+                'UTF-8'
+            );
+
+            $value = preg_replace('/\s+/u', ' ', $value);
+
+            return trim($value);
+        };
+
+        $getIdentity = static function (
+            array $record
+        ) use ($type, $normalize): string {
+            if ($type === 'personnel') {
+                $group = $normalize(
+                    $record['kelompok_kualifikasi']
+                    ?? $record['kualifikasi_usaha']
+                    ?? ''
+                );
+
+                $name = $normalize($record['jabatan'] ?? '');
+
+                if ($group === '' || $name === '') {
+                    return '';
+                }
+
+                return $group . '|' . $name;
+            }
+
+            if ($type === 'equipment') {
+                return $normalize($record['nama'] ?? '');
+            }
+
+            return '';
+        };
+
+        /*
+         * Simpan verifikasi lama berdasarkan identitas.
+         * Identitas duplikat dipertahankan dalam antrean.
+         */
+        foreach ($oldRecords as $record) {
+            if (!is_array($record)) {
+                continue;
+            }
+
+            $identity = $getIdentity($record);
+
+            if ($identity === '') {
+                continue;
+            }
+
+            $status = $record['status_visual']
+                ?? 'Perlu Verifikasi Visual';
+
+            if (!in_array($status, $allowedStatuses, true)) {
+                $status = 'Perlu Verifikasi Visual';
+            }
+
+            $note = $record['catatan_visual'] ?? null;
+
+            if (!is_scalar($note)) {
+                $note = null;
+            }
+
+            $oldMap[$identity][] = [
+                'status_visual' => $status,
+                'catatan_visual' => $note !== null
+                    ? trim((string) $note)
+                    : null,
+            ];
+        }
+
+        /*
+         * Pulihkan verifikasi lama ke hasil ekstraksi baru.
+         */
+        foreach ($newRecords as &$record) {
+            if (!is_array($record)) {
+                continue;
+            }
+
+            $identity = $getIdentity($record);
+
+            if ($identity === '') {
+                $record['status_visual'] =
+                    'Perlu Verifikasi Visual';
+
+                $record['catatan_visual'] = null;
+
+                continue;
+            }
+
+            if (!empty($oldMap[$identity])) {
+                $previousVerification = array_shift(
+                    $oldMap[$identity]
+                );
+
+                $record['status_visual'] =
+                    $previousVerification['status_visual'];
+
+                $record['catatan_visual'] =
+                    $previousVerification['catatan_visual'];
+            } else {
+                $record['status_visual'] =
+                    'Perlu Verifikasi Visual';
+
+                $record['catatan_visual'] = null;
+            }
+        }
+
+        unset($record);
+
+        return $newRecords;
+    }
+
+
+
+
+
+
+    public function reprocessDetails()
+    {
+        $documentId = (int) $this->request->getPost('document_id');
+
+        if ($documentId <= 0) {
+            return redirect()->to(site_url('tender-analysis'))
+                ->with('error', 'ID dokumen tidak valid.');
+        }
+
+        $documentModel = new TenderAnalysisDocumentModel();
+        $document = $documentModel->getDocumentById($documentId);
+
+        if (!$document) {
+            return redirect()->to(site_url('tender-analysis'))
+                ->with('error', 'Dokumen tidak ditemukan.');
+        }
+
+        $packageId = (int) ($document['package_id'] ?? 0);
+        $scenarioId = trim((string) $this->request->getPost('skenario'));
+
+        $redirectUrl = $this->tenderRedirectUrl(
+            $packageId,
+            $documentId,
+            $scenarioId
+        );
+
+        /*
+         * Dokumen informasi umum bukan sumber utama daftar tenaga ahli
+         * dan peralatan. Jangan jalankan ekstraksi detail dari kategori ini.
+         */
+        $category = $this->detectDocumentCategory(
+            (string) ($document['extracted_text'] ?? ''),
+            (string) ($document['original_name'] ?? 'Dokumen Tender')
+        );
+
+        if ($category === 'general') {
+            return redirect()->to($redirectUrl)
+                ->with(
+                    'warning',
+                    'Dokumen Informasi Umum / Uraian Singkat tidak diproses sebagai sumber ekstraksi tenaga ahli dan peralatan. Unggah atau pilih dokumen LDP, LDK, KAK, atau spesifikasi teknis.'
+                );
+        }
+
+        /*
+         * Pastikan data lama valid sebelum memulai proses.
+         * Data lama tidak akan diubah jika ekstraksi gagal.
+         */
+        $oldData = json_decode(
+            (string) ($document['extracted_data'] ?? ''),
+            true
+        );
+
+        if (!is_array($oldData)) {
+            return redirect()->to($redirectUrl)
+                ->with(
+                    'error',
+                    'Data ekstraksi lama tidak valid. Data lama tidak diubah.'
+                );
+        }
+
+        /*
+         * Tentukan lokasi PDF.
+         * Prioritaskan file_path dari database, lalu stored_name.
+         */
+        $storedName = basename(str_replace(
+            '\\',
+            '/',
+            (string) ($document['stored_name'] ?? '')
+        ));
+
+        $databaseFilePath = trim((string) (
+            $document['file_path'] ?? ''
+        ));
+
+        $pdfPath = '';
+
+        if ($databaseFilePath !== '') {
+            $normalizedFilePath = str_replace(
+                ['/', '\\'],
+                DIRECTORY_SEPARATOR,
+                $databaseFilePath
+            );
+
+            if (
+                !preg_match('/^[A-Za-z]:[\\\\\/]/', $databaseFilePath) &&
+                substr($databaseFilePath, 0, 1) !== DIRECTORY_SEPARATOR
+            ) {
+                $candidatePath = rtrim(WRITEPATH, '\\/')
+                    . DIRECTORY_SEPARATOR
+                    . ltrim($normalizedFilePath, '\\/');
+            } else {
+                $candidatePath = $normalizedFilePath;
+            }
+
+            if (is_file($candidatePath)) {
+                $pdfPath = $candidatePath;
+            }
+        }
+
+        if ($pdfPath === '' && $storedName !== '') {
+            $candidatePath = rtrim(WRITEPATH, '\\/')
+                . DIRECTORY_SEPARATOR
+                . 'uploads'
+                . DIRECTORY_SEPARATOR
+                . 'tender_analysis'
+                . DIRECTORY_SEPARATOR
+                . $storedName;
+
+            if (is_file($candidatePath)) {
+                $pdfPath = $candidatePath;
+            }
+        }
+
+        if ($pdfPath === '') {
+            return redirect()->to($redirectUrl)
+                ->with(
+                    'error',
+                    'File PDF asli tidak ditemukan. Periksa lokasi file pada server. Data lama tidak diubah.'
+                );
+        }
+
+        try {
+            // 1. Baca ulang PDF.
+            $extractionService = new TenderPdfExtractionService();
+            $result = $extractionService->extract($pdfPath);
+
+            if (
+                empty($result['extracted_pages']) ||
+                !is_array($result['extracted_pages'])
+            ) {
+                throw new \RuntimeException(
+                    'Halaman PDF tidak berhasil dibaca.'
+                );
+            }
+
+            // 2. Ekstrak ulang informasi umum tender agar data yang sebelumnya
+            // belum terbaca (APBN, pagu/HPS, dan durasi) ikut diperbarui.
+            $informationExtractor = new TenderInformationExtractor();
+            $latestInformation = $informationExtractor->extractFromPages(
+                $result['extracted_pages'] ?? []
+            );
+            foreach ([
+                'nama_pekerjaan',
+                'unit_kerja',
+                'instansi',
+                'direktorat',
+                'tahun_anggaran',
+                'pagu',
+                'hps',
+                'hps_sebelum_pembulatan',
+                'hps_setelah_pembulatan',
+                'sumber_pendanaan',
+                'jangka_pelaksanaan',
+                'masa_pemeliharaan',
+                'lingkup_pekerjaan',
+                'rincian_biaya',
+                'sumber_informasi',
+            ] as $informationKey) {
+                $value = $latestInformation[$informationKey] ?? null;
+
+                // Nilai HPS sebelum/sesudah pembulatan harus disinkronkan
+                // dengan hasil baca PDF TERBARU. Jika klausul eksplisit tidak
+                // ditemukan, hapus nilai lama agar tidak terbaca sebagai
+                // temuan aktif oleh TenderAnalysisMergeService.
+                if (in_array($informationKey, [
+                    'hps_sebelum_pembulatan',
+                    'hps_setelah_pembulatan',
+                ], true)) {
+                    $oldData[$informationKey] = (
+                        $value !== null && trim((string) $value) !== ''
+                    ) ? $value : null;
+                    continue;
+                }
+
+                // Informasi lain tetap memakai perilaku sebelumnya:
+                // nilai lama dipertahankan jika hasil ekstraksi terbaru kosong.
+                if (is_array($value) ? !empty($value) : ($value !== null && trim((string) $value) !== '')) {
+                    $oldData[$informationKey] = $value;
+                }
+            }
+            if (is_array($latestInformation['lokasi'] ?? null)) {
+                $oldLocation = is_array($oldData['lokasi'] ?? null) ? $oldData['lokasi'] : [];
+                foreach ($latestInformation['lokasi'] as $locationKey => $locationValue) {
+                    if ($locationValue !== null && trim((string) $locationValue) !== '') {
+                        $oldLocation[$locationKey] = $locationValue;
+                    }
+                }
+                $oldData['lokasi'] = $oldLocation;
+            }
+
+            // 3. Segarkan klasifikasi dokumen dari isi PDF yang baru dibaca.
+            // Nama file tetap menjadi petunjuk, tetapi bukan satu-satunya sumber.
+            $category = $this->detectDocumentCategory(
+                (string) ($result['extracted_text'] ?? ''),
+                (string) ($document['original_name'] ?? 'Dokumen Tender')
+            );
+            // Jika isi teks tidak cukup untuk mengklasifikasikan, gunakan
+            // kategori tersimpan sebagai petunjuk sekunder (bukan sumber
+            // persyaratan). Ini mencegah Adendum kehilangan parser khususnya.
+            $storedCategory = strtolower(trim((string) ($document['document_category'] ?? '')));
+            if ($category === 'other' && in_array($storedCategory, [
+                'addendum', 'ldp', 'ldk', 'kak', 'technical', 'drawing', 'boq', 'contract', 'general'
+            ], true)) {
+                $category = $storedCategory;
+            }
+            // Kategori baru baru disimpan bersama seluruh hasil setelah proses
+            // ekstraksi dan validasi berhasil (hindari perubahan parsial).
+
+            // 4. Ekstrak persyaratan dari dokumen terpilih.
+            $oldData['diagnostik_ekstraksi_pdf'] =
+                $result['extraction_diagnostics'] ?? [];
+            $requirementExtractor = new TenderRequirementExtractor();
+
+            $requirements = $requirementExtractor->extract(
+                $result['extracted_pages'],
+                $document['original_name'] ?? 'Dokumen Tender',
+                $category
+            );
+
+            $personnel = $requirements['persyaratan_tenaga_ahli'] ?? [];
+            $equipment = $requirements['persyaratan_peralatan'] ?? [];
+            $administration = $requirements['persyaratan_administrasi'] ?? [];
+            $qualification = $requirements['persyaratan_kualifikasi'] ?? [];
+            $sbu = $requirements['persyaratan_sbu'] ?? [];
+            log_message('error', '[SIPRO SBU TRACE 15.15] CONTROLLER_RECEIVED sbu=' . json_encode(array_map(static fn($item) => ['nama' => $item['nama'] ?? '', 'length' => mb_strlen((string) ($item['ketentuan'] ?? ''), 'UTF-8'), 'tail' => mb_substr((string) ($item['ketentuan'] ?? ''), -100, null, 'UTF-8')], is_array($sbu) ? $sbu : []), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+            $experience = $requirements['persyaratan_pengalaman'] ?? [];
+            $participantQualification = $requirements['kualifikasi_peserta'] ?? [];
+
+            foreach ([$personnel, $equipment, $administration, $qualification, $sbu, $experience] as $group) {
+                if (!is_array($group)) {
+                    throw new \RuntimeException('Struktur salah satu kelompok hasil ekstraksi tidak valid.');
+                }
+            }
+
+            $personnelFound = !empty($personnel);
+            $equipmentFound = !empty($equipment);
+            $administrationFound = !empty($administration);
+            $qualificationFound = !empty($qualification);
+            $sbuFound = !empty($sbu);
+            $experienceFound = !empty($experience);
+            $participantQualificationFound = is_array($participantQualification)
+                && ($participantQualification['status'] ?? '') === 'Ditemukan';
+
+            // Addendum yang hanya mengubah KAK/lampiran/ruang lingkup teknis
+            // adalah hasil baca yang valid walaupun tidak mengubah persyaratan.
+            // Dalam kondisi ini, jangan mengosongkan atau menimpa data tender
+            // yang sudah tersimpan dari dokumen LDP/LDK/KAK lainnya.
+            $isInformationalAddendum = $category === 'addendum'
+                && !$personnelFound && !$equipmentFound && !$administrationFound
+                && !$qualificationFound && !$sbuFound && !$experienceFound
+                && !$participantQualificationFound;
+
+            if (
+                !$isInformationalAddendum
+                &&
+                !$personnelFound && !$equipmentFound && !$administrationFound
+                && !$qualificationFound && !$sbuFound && !$experienceFound
+                && !$participantQualificationFound
+            ) {
+                $extractedText = (string) ($result['extracted_text'] ?? '');
+                $nonEmptyPages = 0;
+                $nonEmptyLines = 0;
+                foreach (($result['extracted_pages'] ?? []) as $pageData) {
+                    $pageText = trim((string) ($pageData['text'] ?? ''));
+                    if ($pageText === '') continue;
+                    $nonEmptyPages++;
+                    $nonEmptyLines += count(array_filter(
+                        preg_split('/\r\n|\r|\n/u', $pageText) ?: [],
+                        static fn($line) => trim((string) $line) !== ''
+                    ));
+                }
+                $diagnostic = [
+                    'kategori' => $category,
+                    'halaman_terbaca' => $nonEmptyPages,
+                    'panjang_teks' => mb_strlen($extractedText, 'UTF-8'),
+                    'baris_terbaca' => $nonEmptyLines,
+                ];
+                if (is_array($requirements['diagnostik_addendum'] ?? null)) {
+                    $diagnostic['addendum'] = $requirements['diagnostik_addendum'];
+                }
+                if (is_array($requirements['informasi_addendum'] ?? null)) {
+                    $diagnostic['informasi_addendum'] = $requirements['informasi_addendum'];
+                }
+                $engine = $result['extraction_diagnostics']['engine']
+                    ?? $result['extraction_diagnostics']['method']
+                    ?? null;
+                if (is_string($engine) && trim($engine) !== '') {
+                    $diagnostic['mesin_baca'] = trim($engine);
+                }
+                $diagnosticText = json_encode(
+                    $diagnostic,
+                    JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES
+                );
+
+                if (mb_strlen(trim($extractedText), 'UTF-8') < 80 || $nonEmptyPages === 0) {
+                    throw new \RuntimeException(
+                        'Teks PDF tidak terbaca atau sangat sedikit. Periksa apakah PDF berupa scan dan memerlukan OCR. Data lama tidak diubah. Diagnostik: ' . $diagnosticText
+                    );
+                }
+
+                throw new \RuntimeException(
+                    'PDF berhasil dibaca, tetapi belum ditemukan klausul persyaratan terstruktur yang memenuhi aturan ekstraksi pada dokumen ini. Jabatan di formulir/contoh/tanda tangan tidak dihitung sebagai persyaratan. Data lama tidak diubah. Diagnostik: ' . $diagnosticText
+                );
+            }
+
+            if ($category === 'addendum') {
+                // Addendum adalah dokumen delta. Kelompok yang tidak ditemukan
+                // dalam Addendum tidak boleh menghapus temuan dari hasil baca
+                // sebelumnya atau dari dokumen pemilihan lain.
+                $oldPersonnel = is_array($oldData['persyaratan_tenaga_ahli'] ?? null)
+                    ? $oldData['persyaratan_tenaga_ahli'] : [];
+                $oldEquipment = is_array($oldData['persyaratan_peralatan'] ?? null)
+                    ? $oldData['persyaratan_peralatan'] : [];
+
+                // Hasil Addendum sebelumnya dapat pernah tersimpan sebagai
+                // indikasi personel yang keliru (mis. jabatan pada uraian tugas,
+                // contoh laporan, atau format tanda tangan). Saat dokumen yang
+                // sama diproses ulang, lepaskan kontribusi sumber dokumen ini
+                // terlebih dahulu, lalu masukkan kembali hanya temuan terbaru
+                // yang lolos aturan ekstraksi. Sumber dari KAK/LDP/dokumen lain
+                // pada record yang sama tetap dipertahankan.
+                $currentAddendumName = mb_strtolower(
+                    trim(basename((string) ($document['original_name'] ?? ''))),
+                    'UTF-8'
+                );
+                if ($currentAddendumName !== '') {
+                    $cleanedPersonnel = [];
+                    foreach ($oldPersonnel as $oldRecord) {
+                        if (!is_array($oldRecord)) {
+                            continue;
+                        }
+                        $sources = is_array($oldRecord['sumber'] ?? null)
+                            ? $oldRecord['sumber'] : null;
+                        if ($sources === null) {
+                            $cleanedPersonnel[] = $oldRecord;
+                            continue;
+                        }
+                        $remainingSources = [];
+                        foreach ($sources as $source) {
+                            if (!is_array($source)) {
+                                $remainingSources[] = $source;
+                                continue;
+                            }
+                            $sourceName = mb_strtolower(
+                                trim(basename((string) ($source['dokumen'] ?? ''))),
+                                'UTF-8'
+                            );
+                            if ($sourceName !== $currentAddendumName) {
+                                $remainingSources[] = $source;
+                            }
+                        }
+                        if ($remainingSources === [] && $sources !== []) {
+                            continue;
+                        }
+                        $oldRecord['sumber'] = $remainingSources;
+                        $cleanedPersonnel[] = $oldRecord;
+                    }
+                    $oldPersonnel = $cleanedPersonnel;
+                }
+
+                // Selalu simpan hasil bersih untuk dokumen Addendum yang sedang
+                // diproses ulang, termasuk ketika tidak ada persyaratan personel
+                // baru yang sah.
+                $oldData['persyaratan_tenaga_ahli'] = $personnelFound
+                    ? $this->preserveVisualVerification($personnel, $oldPersonnel, 'personnel')
+                    : $oldPersonnel;
+                if ($equipmentFound) {
+                    $oldData['persyaratan_peralatan'] = $this->preserveVisualVerification(
+                        $equipment, $oldEquipment, 'equipment'
+                    );
+                }
+
+                $summaryService = new TenderRequirementSummaryService();
+                if ($administrationFound) {
+                    $oldData['persyaratan_administrasi'] = $summaryService->summarize($administration);
+                }
+                if ($qualificationFound) {
+                    $oldData['persyaratan_kualifikasi'] = $summaryService->summarize($qualification);
+                }
+                if ($sbuFound) {
+                    $oldData['persyaratan_sbu'] = $sbu;
+                }
+                if ($experienceFound) {
+                    $oldData['persyaratan_pengalaman'] = $experience;
+                }
+                if ($participantQualificationFound) {
+                    $oldData['kualifikasi_peserta'] = $participantQualification;
+                }
+
+                $oldData['informasi_addendum'] = $requirements['informasi_addendum'] ?? [];
+                $oldData['diagnostik_addendum'] = $requirements['diagnostik_addendum'] ?? [];
+                $oldData['catatan_ekstraksi_addendum'] = $isInformationalAddendum
+                    ? [
+                        'Tidak ditemukan perubahan persyaratan administrasi, kualifikasi, SBU, pengalaman, tenaga ahli, atau peralatan yang memenuhi aturan ekstraksi pada Addendum ini.',
+                        'Informasi perubahan ruang lingkup teknis/lampiran disimpan terpisah dan tidak dihitung sebagai persyaratan penyedia.',
+                        'Data persyaratan yang sudah ada dipertahankan tanpa perubahan.',
+                    ]
+                    : ['Temuan persyaratan pada Addendum hanya memperbarui kelompok yang memiliki klausul perubahan eksplisit. Kelompok lain dipertahankan.'];
+                $oldData['status_pencarian_addendum'] = $requirements['status_pencarian'] ?? [];
+            } else {
+            $oldPersonnel = is_array($oldData['persyaratan_tenaga_ahli'] ?? null)
+                ? $oldData['persyaratan_tenaga_ahli'] : [];
+            $oldEquipment = is_array($oldData['persyaratan_peralatan'] ?? null)
+                ? $oldData['persyaratan_peralatan'] : [];
+
+            if ($personnelFound) {
+                $oldData['persyaratan_tenaga_ahli'] = $this->preserveVisualVerification(
+                    $personnel,
+                    $oldPersonnel,
+                    'personnel'
+                );
+            }
+            if ($equipmentFound) {
+                $oldData['persyaratan_peralatan'] = $this->preserveVisualVerification(
+                    $equipment,
+                    $oldEquipment,
+                    'equipment'
+                );
+            }
+
+            // Sinkronkan seluruh kelompok dengan hasil baca terbaru dari PDF ini.
+            // Verifikasi visual dipertahankan hanya jika klausul bernama sama
+            // masih ditemukan. Dokumen lain dalam paket tetap digabung terpisah.
+            $summaryService = new TenderRequirementSummaryService();
+            foreach ([
+                'persyaratan_administrasi' => $administration,
+                'persyaratan_kualifikasi' => $qualification,
+            ] as $key => $newItems) {
+                $oldItems = is_array($oldData[$key] ?? null) ? $oldData[$key] : [];
+                $oldByName = [];
+                foreach ($oldItems as $oldItem) {
+                    if (!is_array($oldItem)) continue;
+                    $name = mb_strtolower(trim((string) ($oldItem['nama'] ?? '')), 'UTF-8');
+                    if ($name !== '') $oldByName[$name] = $oldItem;
+                }
+                foreach ($newItems as &$newItem) {
+                    if (!is_array($newItem)) continue;
+                    $name = mb_strtolower(trim((string) ($newItem['nama'] ?? '')), 'UTF-8');
+                    if ($name !== '' && isset($oldByName[$name])) {
+                        $newItem['status_visual'] = $oldByName[$name]['status_visual'] ?? 'Perlu Verifikasi Visual';
+                        $newItem['catatan_visual'] = $oldByName[$name]['catatan_visual'] ?? null;
+                    }
+                }
+                unset($newItem);
+                $oldData[$key] = $summaryService->summarize($newItems);
+            }
+
+            // Kelompok khusus evaluasi kesiapan juga harus mengikuti hasil
+            // terbaru, termasuk ketika hasilnya kosong agar tidak menyisakan
+            // persyaratan lama yang sudah tidak ditemukan di dokumen ini.
+            $oldData['persyaratan_sbu'] = $sbu;
+            $oldData['persyaratan_pengalaman'] = $experience;
+            $oldData['kualifikasi_peserta'] = is_array($participantQualification)
+                ? $participantQualification
+                : ['kelompok' => null, 'status' => 'Belum Dapat Dipastikan'];
+            $oldData['persyaratan_tenaga_ahli'] = $personnelFound
+                ? $oldData['persyaratan_tenaga_ahli']
+                : [];
+            $oldData['persyaratan_peralatan'] = $equipmentFound
+                ? $oldData['persyaratan_peralatan']
+                : [];
+            $oldData['status_pencarian'] = $requirements['status_pencarian'] ?? [];
+            $oldData['cakupan_ekstraksi'] = $requirements['cakupan_ekstraksi'] ?? [];
+            $oldData['metadata'] = $requirements['metadata'] ?? [];
+            $oldData['catatan_ekstraksi'] = $requirements['catatan'] ?? [];
+            }
+
+            // Diagnostik 15.15: pastikan nilai SBU sebelum serialisasi JSON.
+            $preSaveSbu = $oldData['persyaratan_sbu'] ?? [];
+            log_message('error', '[SIPRO SBU TRACE 15.15] BEFORE_JSON sbu=' . json_encode(array_map(static fn($item) => ['nama' => $item['nama'] ?? '', 'length' => mb_strlen((string) ($item['ketentuan'] ?? ''), 'UTF-8'), 'tail' => mb_substr((string) ($item['ketentuan'] ?? ''), -100, null, 'UTF-8')], is_array($preSaveSbu) ? $preSaveSbu : []), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+
+            // 4. Encode seluruh data yang sudah digabungkan.
+            $jsonData = json_encode(
+                $oldData,
+                JSON_UNESCAPED_UNICODE |
+                JSON_UNESCAPED_SLASHES |
+                JSON_INVALID_UTF8_SUBSTITUTE
+            );
+
+            if ($jsonData === false) {
+                throw new \RuntimeException(
+                    'Gagal mengubah hasil ekstraksi menjadi JSON.'
+                );
+            }
+
+            // 5. Simpan satu kali setelah seluruh validasi selesai.
+            $updated = $documentModel->updateExtraction(
+                $documentId,
+                [
+                    'document_category' => $category,
+                    'extraction_status' => 'success',
+                    'analysis_status' => 'completed',
+                    'page_count' => (int) ($result['page_count'] ?? 0),
+                    'extracted_text' => (string) ($result['extracted_text'] ?? ''),
+                    'extracted_data' => $jsonData,
+                    'extraction_error' => null,
+                    'extracted_at' => date('Y-m-d H:i:s'),
+                    'analyzed_at' => date('Y-m-d H:i:s'),
+                ]
+            );
+
+            if (!$updated) {
+                throw new \RuntimeException(
+                    'Gagal menyimpan hasil ekstraksi terbaru. Data lama tidak diubah.'
+                );
+            }
+
+            // 6. Verifikasi data yang benar-benar tersimpan.
+            $savedDocument = $documentModel->getDocumentById($documentId);
+
+            if (!$savedDocument) {
+                throw new \RuntimeException(
+                    'Dokumen tidak dapat dibaca kembali setelah penyimpanan.'
+                );
+            }
+
+            $savedData = json_decode(
+                (string) ($savedDocument['extracted_data'] ?? ''),
+                true
+            );
+
+            if (!is_array($savedData)) {
+                throw new \RuntimeException(
+                    'JSON hasil ekstraksi yang tersimpan tidak valid.'
+                );
+            }
+            $savedSbuTrace = $savedData['persyaratan_sbu'] ?? [];
+            log_message('error', '[SIPRO SBU TRACE 15.15] AFTER_DB_READ sbu=' . json_encode(array_map(static fn($item) => ['nama' => $item['nama'] ?? '', 'length' => mb_strlen((string) ($item['ketentuan'] ?? ''), 'UTF-8'), 'tail' => mb_substr((string) ($item['ketentuan'] ?? ''), -100, null, 'UTF-8')], is_array($savedSbuTrace) ? $savedSbuTrace : []), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+
+            if ($personnelFound) {
+                $savedPersonnel = $savedData['persyaratan_tenaga_ahli'] ?? null;
+
+                if (
+                    !is_array($savedPersonnel) ||
+                    count($savedPersonnel) !== count($personnel)
+                ) {
+                    throw new \RuntimeException(
+                        'Verifikasi penyimpanan data tenaga ahli tidak sesuai.'
+                    );
+                }
+            }
+
+            if ($equipmentFound) {
+                $savedEquipment = $savedData['persyaratan_peralatan'] ?? null;
+
+                if (
+                    !is_array($savedEquipment) ||
+                    count($savedEquipment) !== count($equipment)
+                ) {
+                    throw new \RuntimeException(
+                        'Verifikasi penyimpanan data peralatan tidak sesuai.'
+                    );
+                }
+            }
+
+            if ($isInformationalAddendum) {
+                $message = 'Ekstraksi ulang Addendum berhasil. Tidak ditemukan perubahan persyaratan penyedia yang memenuhi aturan ekstraksi; informasi perubahan ruang lingkup teknis disimpan terpisah. Data persyaratan dari dokumen lain tetap dipertahankan.';
+                return redirect()->to($redirectUrl)
+                    ->with('success', $message);
+            }
+
+            $updatedGroups = [];
+            if ($personnelFound) $updatedGroups[] = count($personnel) . ' tenaga ahli/personel';
+            if ($administrationFound) {
+                $updatedGroups[] = count($administration) . ' persyaratan administrasi';
+            } else {
+                $updatedGroups[] = '0 persyaratan administrasi (temuan lama dibersihkan)';
+            }
+            if ($qualificationFound) $updatedGroups[] = count($qualification) . ' persyaratan kualifikasi';
+            if ($sbuFound) $updatedGroups[] = count($sbu) . ' kelompok persyaratan SBU';
+            if ($experienceFound) $updatedGroups[] = count($experience) . ' kelompok persyaratan pengalaman';
+            if ($equipmentFound) $updatedGroups[] = count($equipment) . ' persyaratan peralatan';
+            if ($participantQualificationFound) $updatedGroups[] = 'kualifikasi peserta';
+
+            $message = 'Ekstraksi ulang berhasil. Kelompok yang diperbarui: '
+                . implode('; ', $updatedGroups)
+                . '. Verifikasi visual pada klausul yang masih cocok berdasarkan nama dipertahankan.';
+
+            return redirect()->to($redirectUrl)
+                ->with('success', $message);
+        } catch (\Throwable $e) {
+            log_message(
+                'error',
+                '[REPROCESS] Gagal untuk dokumen ' . $documentId
+                . ': ' . $e->getMessage()
+                . ' | File: ' . $e->getFile()
+                . ' | Line: ' . $e->getLine()
+            );
+
+            return redirect()->to($redirectUrl)
+                ->with(
+                    'error',
+                    'Ekstraksi ulang gagal: ' . $e->getMessage()
+                    . ' Silakan periksa kembali hasil dan status dokumen.'
+                );
+        }
+    }
+
+
+
+
+}
