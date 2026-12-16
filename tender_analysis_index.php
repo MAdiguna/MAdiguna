@@ -578,8 +578,8 @@ $documentScopeGroups = $buildScopeGroups(
 .sipro-analysis-pane[hidden]{display:none!important}.sipro-analysis-pane{min-width:0}
 </style>
 <div class="sipro-analysis-tabs" role="tablist" aria-label="Navigasi hasil analisis tender">
-<button type="button" class="sipro-analysis-tab" id="siproTabAnalisis" role="tab" aria-controls="siproPaneAnalisis" aria-selected="true" onclick="document.getElementById('siproPaneAnalisis').hidden=false;document.getElementById('siproPaneHasil').hidden=true;this.setAttribute('aria-selected','true');document.getElementById('siproTabHasil').setAttribute('aria-selected','false');">Analisis Tender</button>
-<button type="button" class="sipro-analysis-tab" id="siproTabHasil" role="tab" aria-controls="siproPaneHasil" aria-selected="false" onclick="document.getElementById('siproPaneAnalisis').hidden=true;document.getElementById('siproPaneHasil').hidden=false;this.setAttribute('aria-selected','true');document.getElementById('siproTabAnalisis').setAttribute('aria-selected','false');">Hasil Analisa</button>
+<button type="button" class="sipro-analysis-tab" id="siproTabAnalisis" role="tab" aria-controls="siproPaneAnalisis" aria-selected="true">Analisis Tender</button>
+<button type="button" class="sipro-analysis-tab" id="siproTabHasil" role="tab" aria-controls="siproPaneHasil" aria-selected="false">Hasil Analisa</button>
 </div>
 <div class="sipro-analysis-pane" id="siproPaneAnalisis" role="tabpanel" aria-labelledby="siproTabAnalisis">
             <section class="tender-result-card">
@@ -4801,6 +4801,37 @@ document.addEventListener('DOMContentLoaded', function () {
 
 </script>
 
+
+<script>
+(function () {
+    var tabAnalisis = document.getElementById('siproTabAnalisis');
+    var tabHasil = document.getElementById('siproTabHasil');
+    var paneAnalisis = document.getElementById('siproPaneAnalisis');
+    var paneHasil = document.getElementById('siproPaneHasil');
+
+    if (!tabAnalisis || !tabHasil || !paneAnalisis || !paneHasil) return;
+
+    function activateTab(showResult) {
+        paneAnalisis.hidden = showResult;
+        paneHasil.hidden = !showResult;
+        tabAnalisis.setAttribute('aria-selected', showResult ? 'false' : 'true');
+        tabHasil.setAttribute('aria-selected', showResult ? 'true' : 'false');
+        tabAnalisis.classList.toggle('is-active', !showResult);
+        tabHasil.classList.toggle('is-active', showResult);
+    }
+
+    tabAnalisis.addEventListener('click', function (event) {
+        event.preventDefault();
+        activateTab(false);
+    });
+    tabHasil.addEventListener('click', function (event) {
+        event.preventDefault();
+        activateTab(true);
+    });
+
+    activateTab(false);
+})();
+</script>
 </body>
 </html>
 
