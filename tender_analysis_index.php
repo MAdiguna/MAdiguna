@@ -572,17 +572,16 @@ $documentScopeGroups = $buildScopeGroups(
             ?>
 
             <style>
-                .sipro-analysis-tabs{display:flex;gap:8px;flex-wrap:wrap;margin:18px 0 14px;padding:6px;background:#eef4f8;border:1px solid #dbe5ef;border-radius:12px}
-                .sipro-analysis-tab{appearance:none;border:0;border-radius:8px;padding:11px 17px;background:transparent;color:#475569;font-size:12px;font-weight:800;cursor:pointer}
-                .sipro-analysis-tab[aria-selected="true"]{background:#0f766e;color:#fff;box-shadow:0 2px 7px rgba(15,118,110,.18)}
-                .sipro-analysis-pane[hidden]{display:none!important}
-                .sipro-analysis-pane{min-width:0}
-            </style>
-            <div class="sipro-analysis-tabs" role="tablist" aria-label="Navigasi hasil analisis tender">
-                <button type="button" class="sipro-analysis-tab" id="siproTabAnalisis" role="tab" aria-controls="siproPaneAnalisis" aria-selected="true">Analisis Tender</button>
-                <button type="button" class="sipro-analysis-tab" id="siproTabHasil" role="tab" aria-controls="siproPaneHasil" aria-selected="false">Hasil Analisa</button>
-            </div>
-            <div class="sipro-analysis-pane" id="siproPaneAnalisis" role="tabpanel" aria-labelledby="siproTabAnalisis">
+.sipro-analysis-tabs{display:flex;gap:8px;flex-wrap:wrap;margin:18px 0 14px;padding:6px;background:#eef4f8;border:1px solid #dbe5ef;border-radius:12px}
+.sipro-analysis-tab{appearance:none;border:0;border-radius:8px;padding:11px 17px;background:transparent;color:#475569;font-size:12px;font-weight:800;cursor:pointer}
+.sipro-analysis-tab[aria-selected="true"]{background:#0f766e;color:#fff;box-shadow:0 2px 7px rgba(15,118,110,.18)}
+.sipro-analysis-pane[hidden]{display:none!important}.sipro-analysis-pane{min-width:0}
+</style>
+<div class="sipro-analysis-tabs" role="tablist" aria-label="Navigasi hasil analisis tender">
+<button type="button" class="sipro-analysis-tab" id="siproTabAnalisis" role="tab" aria-controls="siproPaneAnalisis" aria-selected="true">Analisis Tender</button>
+<button type="button" class="sipro-analysis-tab" id="siproTabHasil" role="tab" aria-controls="siproPaneHasil" aria-selected="false">Hasil Analisa</button>
+</div>
+<div class="sipro-analysis-pane" id="siproPaneAnalisis" role="tabpanel" aria-labelledby="siproTabAnalisis">
             <section class="tender-result-card">
                 <div style="display:flex;justify-content:space-between;align-items:center;gap:15px;flex-wrap:wrap;margin-bottom:18px;">
                     <div>
@@ -2384,83 +2383,7 @@ foreach ($sbuRequirements as $requirement) {
                         dapat dievaluasi secara memadai.
                     </p>
 
-                <?php else: ?>
-                                    <span style="color:#991b1b;">Tidak ditemukan di Profil Perusahaan</span>
-                                <?php endif; ?>
-                            </td>
-                            <td style="padding:9px;"><?= esc($formatDate($companySbu['valid_until'] ?? '')); ?></td>
-                            <td style="padding:9px;"><span style="display:inline-block;padding:4px 7px;border-radius:20px;font-size:9px;font-weight:850;<?= esc($statusClass($itemStatus)); ?>"><?= esc(strtoupper($itemStatus)); ?></span><div style="margin-top:5px;color:#64748b;line-height:1.5;"><?= esc($item['reason'] ?? ''); ?></div></td>
-                        </tr>
-                        <?php $sourceLabel = $sourceText($item['sources'] ?? []); ?>
-                        <?php if ($sourceLabel !== ''): ?><tr style="background:#fafcff;"><td colspan="5" style="padding:6px 9px;color:#64748b;font-size:10px;">Sumber persyaratan: <?= esc($sourceLabel); ?></td></tr><?php endif; ?>
-                    <?php endforeach; ?>
-                    </tbody>
-                </table>
-            </div>
-        <?php else: ?>
-            <div style="padding:12px;border:1px dashed #cbd5e1;border-radius:9px;color:#64748b;font-size:11px;">Belum ada persyaratan SBU resmi yang berhasil diekstrak dan dapat dibandingkan dengan Profil Perusahaan.</div>
-        <?php endif; ?>
-    </div>
 
-    <div style="margin-top:18px;">
-        <h6 style="margin:0 0 9px;color:#173b63;font-size:13px;font-weight:850;">2. Pencocokan Tenaga Ahli Tender dengan Profil Perusahaan</h6>
-        <?php if ($personnelItems !== []): ?>
-            <div style="overflow-x:auto;">
-                <table style="width:100%;min-width:900px;border-collapse:collapse;font-size:11px;">
-                    <thead><tr style="background:#f1f5f9;color:#334155;">
-                        <th style="padding:9px;text-align:left;">Posisi / Persyaratan Tender</th>
-                        <th style="padding:9px;text-align:left;">SKK / Jenjang Diminta</th>
-                        <th style="padding:9px;text-align:left;">Tenaga Ahli di Profil</th>
-                        <th style="padding:9px;text-align:left;">SKK / Jenjang Profil</th>
-                        <th style="padding:9px;text-align:left;">Pengalaman</th>
-                        <th style="padding:9px;text-align:left;">Hasil</th>
-                    </tr></thead>
-                    <tbody>
-                    <?php foreach ($personnelItems as $item): ?>
-                        <?php
-                            $expert = is_array($item['company_expert'] ?? null) ? $item['company_expert'] : [];
-                            $itemStatus = (string) ($item['status'] ?? 'Perlu Verifikasi');
-                            $requiredSkk = trim((string) ($item['required_skk_code'] ?? ''));
-                            $requiredSkkName = trim((string) ($item['required_skk_name'] ?? ''));
-                            $requiredLevel = trim((string) ($item['required_level'] ?? ''));
-                            $requiredExperience = $item['required_experience_years'] ?? null;
-                            $verifiedExperience = $item['verified_experience_years'] ?? null;
-                        ?>
-                        <tr style="border-bottom:1px solid #e2e8f0;vertical-align:top;">
-                            <td style="padding:9px;"><strong><?= esc($item['name'] ?? 'Posisi tenaga ahli'); ?></strong></td>
-                            <td style="padding:9px;">
-                                <?= esc($requiredSkk !== '' ? $requiredSkk : ($requiredSkkName !== '' ? $requiredSkkName : 'Tidak disebutkan')); ?>
-                                <?php if ($requiredLevel !== ''): ?><div style="margin-top:3px;color:#64748b;">Jenjang <?= esc($requiredLevel); ?></div><?php endif; ?>
-                            </td>
-                            <td style="padding:9px;">
-                                <?php if ($expert !== []): ?>
-                                    <strong><?= esc($expert['name'] ?? 'Nama belum tersedia'); ?></strong>
-                                    <div style="margin-top:3px;color:#64748b;"><?= esc($expert['position'] ?? ''); ?></div>
-                                <?php else: ?>
-                                    <span style="color:#991b1b;">Belum ditemukan kandidat sesuai</span>
-                                <?php endif; ?>
-                            </td>
-                            <td style="padding:9px;">
-                                <?= esc($expert['skk_code'] ?? '-'); ?>
-                                <?php if (!empty($expert['skk_name'])): ?><div style="margin-top:3px;color:#64748b;"><?= esc($expert['skk_name']); ?></div><?php endif; ?>
-                                <div style="margin-top:3px;color:#64748b;">Jenjang <?= esc($expert['level'] ?? '-'); ?></div>
-                                <?php if (!empty($expert['valid_until'])): ?><div style="margin-top:3px;color:#64748b;">Berlaku s.d. <?= esc($formatDate($expert['valid_until'])); ?></div><?php endif; ?>
-                            </td>
-                            <td style="padding:9px;">
-                                <?= $verifiedExperience !== null ? esc(number_format((float) $verifiedExperience, 1, ',', '.') . ' tahun terverifikasi') : 'Belum terverifikasi'; ?>
-                                <?php if ($requiredExperience !== null && $requiredExperience !== ''): ?><div style="margin-top:3px;color:#64748b;">Minimum <?= esc((string) $requiredExperience); ?> tahun</div><?php endif; ?>
-                            </td>
-                            <td style="padding:9px;"><span style="display:inline-block;padding:4px 7px;border-radius:20px;font-size:9px;font-weight:850;<?= esc($statusClass($itemStatus)); ?>"><?= esc(strtoupper($itemStatus)); ?></span><div style="margin-top:5px;color:#64748b;line-height:1.5;"><?= esc($item['reason'] ?? ''); ?></div></td>
-                        </tr>
-                    <?php endforeach; ?>
-                    </tbody>
-                </table>
-            </div>
-        <?php else: ?>
-            <div style="padding:12px;border:1px dashed #cbd5e1;border-radius:9px;color:#64748b;font-size:11px;">Belum ada persyaratan tenaga ahli resmi yang berhasil diekstrak dan dapat dibandingkan dengan Profil Perusahaan. Rekomendasi tenaga ahli SIPRO tidak dihitung sebagai persyaratan tender.</div>
-        <?php endif; ?>
-    </div>
-</section>
 
                 <?php else: ?>
 
@@ -3958,10 +3881,11 @@ foreach ($sbuRequirements as $requirement) {
                     <?php endif; ?>
                 </section>
 
-
             </div>
-            <div class="sipro-analysis-pane" id="siproPaneHasil" role="tabpanel" aria-labelledby="siproTabHasil" hidden>
-<?php
+<div class="sipro-analysis-pane" id="siproPaneHasil" role="tabpanel" aria-labelledby="siproTabHasil" hidden>
+<?php if ($hasReadinessEvaluation): ?>
+                    <!-- Ringkasan perbandingan SBU, tenaga ahli, indikator kesiapan, dan KSO -->
+                    <?php
 /**
  * Ringkasan perbandingan persyaratan tender dengan Profil Perusahaan.
  * Data berasal dari TenderReadinessEvaluationService; tidak membuat
@@ -4116,9 +4040,88 @@ $ksoUrl = site_url('kso') . '?' . http_build_query(array_filter([
                                 <?php if ($companySbu !== []): ?>
                                     <strong><?= esc($companySbu['sbu_code'] ?? '-'); ?></strong>
                                     <div style="color:#64748b;margin-top:3px;">Kualifikasi <?= esc($companySbu['qualification'] ?? '-'); ?></div>
-                
+                                <?php else: ?>
+                                    <span style="color:#991b1b;">Tidak ditemukan di Profil Perusahaan</span>
+                                <?php endif; ?>
+                            </td>
+                            <td style="padding:9px;"><?= esc($formatDate($companySbu['valid_until'] ?? '')); ?></td>
+                            <td style="padding:9px;"><span style="display:inline-block;padding:4px 7px;border-radius:20px;font-size:9px;font-weight:850;<?= esc($statusClass($itemStatus)); ?>"><?= esc(strtoupper($itemStatus)); ?></span><div style="margin-top:5px;color:#64748b;line-height:1.5;"><?= esc($item['reason'] ?? ''); ?></div></td>
+                        </tr>
+                        <?php $sourceLabel = $sourceText($item['sources'] ?? []); ?>
+                        <?php if ($sourceLabel !== ''): ?><tr style="background:#fafcff;"><td colspan="5" style="padding:6px 9px;color:#64748b;font-size:10px;">Sumber persyaratan: <?= esc($sourceLabel); ?></td></tr><?php endif; ?>
+                    <?php endforeach; ?>
+                    </tbody>
+                </table>
             </div>
-            <?php else: ?>
+        <?php else: ?>
+            <div style="padding:12px;border:1px dashed #cbd5e1;border-radius:9px;color:#64748b;font-size:11px;">Belum ada persyaratan SBU resmi yang berhasil diekstrak dan dapat dibandingkan dengan Profil Perusahaan.</div>
+        <?php endif; ?>
+    </div>
+
+    <div style="margin-top:18px;">
+        <h6 style="margin:0 0 9px;color:#173b63;font-size:13px;font-weight:850;">2. Pencocokan Tenaga Ahli Tender dengan Profil Perusahaan</h6>
+        <?php if ($personnelItems !== []): ?>
+            <div style="overflow-x:auto;">
+                <table style="width:100%;min-width:900px;border-collapse:collapse;font-size:11px;">
+                    <thead><tr style="background:#f1f5f9;color:#334155;">
+                        <th style="padding:9px;text-align:left;">Posisi / Persyaratan Tender</th>
+                        <th style="padding:9px;text-align:left;">SKK / Jenjang Diminta</th>
+                        <th style="padding:9px;text-align:left;">Tenaga Ahli di Profil</th>
+                        <th style="padding:9px;text-align:left;">SKK / Jenjang Profil</th>
+                        <th style="padding:9px;text-align:left;">Pengalaman</th>
+                        <th style="padding:9px;text-align:left;">Hasil</th>
+                    </tr></thead>
+                    <tbody>
+                    <?php foreach ($personnelItems as $item): ?>
+                        <?php
+                            $expert = is_array($item['company_expert'] ?? null) ? $item['company_expert'] : [];
+                            $itemStatus = (string) ($item['status'] ?? 'Perlu Verifikasi');
+                            $requiredSkk = trim((string) ($item['required_skk_code'] ?? ''));
+                            $requiredSkkName = trim((string) ($item['required_skk_name'] ?? ''));
+                            $requiredLevel = trim((string) ($item['required_level'] ?? ''));
+                            $requiredExperience = $item['required_experience_years'] ?? null;
+                            $verifiedExperience = $item['verified_experience_years'] ?? null;
+                        ?>
+                        <tr style="border-bottom:1px solid #e2e8f0;vertical-align:top;">
+                            <td style="padding:9px;"><strong><?= esc($item['name'] ?? 'Posisi tenaga ahli'); ?></strong></td>
+                            <td style="padding:9px;">
+                                <?= esc($requiredSkk !== '' ? $requiredSkk : ($requiredSkkName !== '' ? $requiredSkkName : 'Tidak disebutkan')); ?>
+                                <?php if ($requiredLevel !== ''): ?><div style="margin-top:3px;color:#64748b;">Jenjang <?= esc($requiredLevel); ?></div><?php endif; ?>
+                            </td>
+                            <td style="padding:9px;">
+                                <?php if ($expert !== []): ?>
+                                    <strong><?= esc($expert['name'] ?? 'Nama belum tersedia'); ?></strong>
+                                    <div style="margin-top:3px;color:#64748b;"><?= esc($expert['position'] ?? ''); ?></div>
+                                <?php else: ?>
+                                    <span style="color:#991b1b;">Belum ditemukan kandidat sesuai</span>
+                                <?php endif; ?>
+                            </td>
+                            <td style="padding:9px;">
+                                <?= esc($expert['skk_code'] ?? '-'); ?>
+                                <?php if (!empty($expert['skk_name'])): ?><div style="margin-top:3px;color:#64748b;"><?= esc($expert['skk_name']); ?></div><?php endif; ?>
+                                <div style="margin-top:3px;color:#64748b;">Jenjang <?= esc($expert['level'] ?? '-'); ?></div>
+                                <?php if (!empty($expert['valid_until'])): ?><div style="margin-top:3px;color:#64748b;">Berlaku s.d. <?= esc($formatDate($expert['valid_until'])); ?></div><?php endif; ?>
+                            </td>
+                            <td style="padding:9px;">
+                                <?= $verifiedExperience !== null ? esc(number_format((float) $verifiedExperience, 1, ',', '.') . ' tahun terverifikasi') : 'Belum terverifikasi'; ?>
+                                <?php if ($requiredExperience !== null && $requiredExperience !== ''): ?><div style="margin-top:3px;color:#64748b;">Minimum <?= esc((string) $requiredExperience); ?> tahun</div><?php endif; ?>
+                            </td>
+                            <td style="padding:9px;"><span style="display:inline-block;padding:4px 7px;border-radius:20px;font-size:9px;font-weight:850;<?= esc($statusClass($itemStatus)); ?>"><?= esc(strtoupper($itemStatus)); ?></span><div style="margin-top:5px;color:#64748b;line-height:1.5;"><?= esc($item['reason'] ?? ''); ?></div></td>
+                        </tr>
+                    <?php endforeach; ?>
+                    </tbody>
+                </table>
+            </div>
+        <?php else: ?>
+            <div style="padding:12px;border:1px dashed #cbd5e1;border-radius:9px;color:#64748b;font-size:11px;">Belum ada persyaratan tenaga ahli resmi yang berhasil diekstrak dan dapat dibandingkan dengan Profil Perusahaan. Rekomendasi tenaga ahli SIPRO tidak dihitung sebagai persyaratan tender.</div>
+        <?php endif; ?>
+    </div>
+</section>
+<?php else: ?>
+<div class="tender-empty-state"><h4>Hasil Analisa Belum Tersedia</h4><p>Perbandingan SBU, tenaga ahli, dan indikator peluang akan tampil setelah evaluasi kesiapan perusahaan tersedia.</p></div>
+<?php endif; ?>
+</div>
+<?php else: ?>
                 <section class="tender-result-panel" style="margin:18px 0;padding:28px 20px;border:1px dashed #cbd5e1;border-radius:14px;background:#f8fafc;text-align:center;">
                     <div style="font-size:28px;color:#94a3b8;margin-bottom:8px;"><i class="fas fa-chart-column"></i></div>
                     <h3 style="margin:0 0 7px;color:#334155;font-size:17px;">Pencocokan Kesiapan Perusahaan Belum Tersedia</h3>
@@ -4132,30 +4135,9 @@ $ksoUrl = site_url('kso') . '?' . http_build_query(array_filter([
 <script src="https://cdn.jsdelivr.net/npm/sweetalert2@11"></script>
 <script>
 document.addEventListener('DOMContentLoaded', function () {
-    const tabAnalisis = document.getElementById('siproTabAnalisis');
-    const tabHasil = document.getElementById('siproTabHasil');
-    const paneAnalisis = document.getElementById('siproPaneAnalisis');
-    const paneHasil = document.getElementById('siproPaneHasil');
-    if (tabAnalisis && tabHasil && paneAnalisis && paneHasil) {
-        function activateAnalysisTab(showResult) {
-            tabAnalisis.setAttribute('aria-selected', showResult ? 'false' : 'true');
-            tabHasil.setAttribute('aria-selected', showResult ? 'true' : 'false');
-            paneAnalisis.hidden = showResult;
-            paneHasil.hidden = !showResult;
-        }
-        tabAnalisis.addEventListener('click', function () { activateAnalysisTab(false); });
-        tabHasil.addEventListener('click', function () { activateAnalysisTab(true); });
-        [tabAnalisis, tabHasil].forEach(function (tab) {
-            tab.addEventListener('keydown', function (event) {
-                if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
-                    event.preventDefault();
-                    const next = tab === tabAnalisis ? tabHasil : tabAnalisis;
-                    next.focus();
-                    next.click();
-                }
-            });
-        });
-    }
+ const a=document.getElementById('siproTabAnalisis'),b=document.getElementById('siproTabHasil');
+ const pa=document.getElementById('siproPaneAnalisis'),pb=document.getElementById('siproPaneHasil');
+ if(a&&b&&pa&&pb){const activate=show=>{a.setAttribute('aria-selected',show?'false':'true');b.setAttribute('aria-selected',show?'true':'false');pa.hidden=show;pb.hidden=!show;};a.addEventListener('click',()=>activate(false));b.addEventListener('click',()=>activate(true));}
 });
 document.addEventListener('DOMContentLoaded', function () {
     const successMessage = <?= json_encode(session()->getFlashdata('success') ?: '') ?>;
