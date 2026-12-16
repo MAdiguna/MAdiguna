@@ -578,8 +578,8 @@ $documentScopeGroups = $buildScopeGroups(
 .sipro-analysis-pane[hidden]{display:none!important}.sipro-analysis-pane{min-width:0}
 </style>
 <div class="sipro-analysis-tabs" role="tablist" aria-label="Navigasi hasil analisis tender">
-<button type="button" class="sipro-analysis-tab" id="siproTabAnalisis" role="tab" aria-controls="siproPaneAnalisis" aria-selected="true">Analisis Tender</button>
-<button type="button" class="sipro-analysis-tab" id="siproTabHasil" role="tab" aria-controls="siproPaneHasil" aria-selected="false">Hasil Analisa</button>
+<button type="button" class="sipro-analysis-tab" id="siproTabAnalisis" role="tab" aria-controls="siproPaneAnalisis" aria-selected="true" onclick="document.getElementById('siproPaneAnalisis').hidden=false;document.getElementById('siproPaneHasil').hidden=true;this.setAttribute('aria-selected','true');document.getElementById('siproTabHasil').setAttribute('aria-selected','false');">Analisis Tender</button>
+<button type="button" class="sipro-analysis-tab" id="siproTabHasil" role="tab" aria-controls="siproPaneHasil" aria-selected="false" onclick="document.getElementById('siproPaneAnalisis').hidden=true;document.getElementById('siproPaneHasil').hidden=false;this.setAttribute('aria-selected','true');document.getElementById('siproTabAnalisis').setAttribute('aria-selected','false');">Hasil Analisa</button>
 </div>
 <div class="sipro-analysis-pane" id="siproPaneAnalisis" role="tabpanel" aria-labelledby="siproTabAnalisis">
             <section class="tender-result-card">
@@ -4120,7 +4120,6 @@ $ksoUrl = site_url('kso') . '?' . http_build_query(array_filter([
 <?php else: ?>
 <div class="tender-empty-state"><h4>Hasil Analisa Belum Tersedia</h4><p>Perbandingan SBU, tenaga ahli, dan indikator peluang akan tampil setelah evaluasi kesiapan perusahaan tersedia.</p></div>
 <?php endif; ?>
-</div>
 <?php else: ?>
                 <section class="tender-result-panel" style="margin:18px 0;padding:28px 20px;border:1px dashed #cbd5e1;border-radius:14px;background:#f8fafc;text-align:center;">
                     <div style="font-size:28px;color:#94a3b8;margin-bottom:8px;"><i class="fas fa-chart-column"></i></div>
@@ -4128,17 +4127,13 @@ $ksoUrl = site_url('kso') . '?' . http_build_query(array_filter([
                     <p style="margin:0;color:#64748b;font-size:12px;line-height:1.7;">Hasil identifikasi dokumen ditampilkan berdasarkan ekstraksi PDF. Pencocokan kesiapan perusahaan akan tersedia setelah proses evaluasi kesiapan diaktifkan; hasil ekstraksi tidak perlu dijalankan ulang.</p>
                 </section>
             <?php endif; ?>
+        </div>
 
         </main>
 
 <div class="mobile-menu-overlay" id="mobileMenuOverlay" hidden></div>
 <script src="https://cdn.jsdelivr.net/npm/sweetalert2@11"></script>
 <script>
-document.addEventListener('DOMContentLoaded', function () {
- const a=document.getElementById('siproTabAnalisis'),b=document.getElementById('siproTabHasil');
- const pa=document.getElementById('siproPaneAnalisis'),pb=document.getElementById('siproPaneHasil');
- if(a&&b&&pa&&pb){const activate=show=>{a.setAttribute('aria-selected',show?'false':'true');b.setAttribute('aria-selected',show?'true':'false');pa.hidden=show;pb.hidden=!show;};a.addEventListener('click',()=>activate(false));b.addEventListener('click',()=>activate(true));}
-});
 document.addEventListener('DOMContentLoaded', function () {
     const successMessage = <?= json_encode(session()->getFlashdata('success') ?: '') ?>;
     const errorMessage = <?= json_encode(session()->getFlashdata('error') ?: '') ?>;
